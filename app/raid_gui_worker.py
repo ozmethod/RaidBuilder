@@ -1,0 +1,436 @@
+"""Background process for the desktop GUI. JSON lines on stdout; no Tk calls."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import traceback
+from collections import Counter
+from pathlib import Path
+
+from raid_paths import config_file
+from raid_signup_profiles import read_signup_csv, require_signup_mode
+
+AVAILABILITY = {"n1_10", "n1_20", "n2_10", "n2_20"}
+
+
+def emit(kind, **data):
+    print(json.dumps({"kind": kind, **data}, ensure_ascii=True), flush=True)
+
+
+def validate_recruits(recruits, rows):
+    seen_names = {str(r.get("character", "")).strip().casefold() for r in rows}
+    seen_ids = {str(r.get("player", "")).strip().casefold() for r in rows}
+    for i, rec in enumerate(recruits):
+        name = rec["name"].strip()
+        if not name or name.casefold() in seen_names:
+            raise ValueError(
+                "PUG names must be nonempty and unique, and not match an existing signup: " + name
+            )
+        seen_names.add(name.casefold())
+        avail = set(rec["availability"])
+        if not avail or not avail <= AVAILABILITY:
+            raise ValueError(f"Select at least one valid raid for {name}.")
+        uid = f"gui-extra-{i + 1}"
+        while uid.casefold() in seen_ids:
+            uid += "-extra"
+        seen_ids.add(uid.casefold())
+        row = {
+            "player": uid,
+            "character": name,
+            "class": rec["class"],
+            "spec": rec["spec"],
+            "role": rec["role"],
+        }
+        row.update({key: "yes" if key in avail else "" for key in AVAILABILITY})
+        row["hypothetical"] = "yes"
+        rows.append(row)
+    return rows
+
+
+def serialize_result(
+    rb, players, result, cfg, buffs, summary, warnings, report, request, gbuffs=()
+):
+    import raid_parse as parse
+    from raid_attendance import rotation_weights
+
+    mode = parse.settings(cfg)
+    instances = result["raid_instances"]
+    night_names = cfg["nights"]
+    assigned = {p.idx: {} for p in players}
+
+    def member(p, role, n, t):
+        return dict(
+            name=p.char,
+            player_id=p.name,
+            cls=p.cls.title(),
+            spec=p.spec_for_role(role).title(),
+            role=role,
+            offspec=role != p.role,
+            dps_style=p.dps_style(role),
+            signup_status=p.signup_state(n, t) or "unsigned",
+        )
+
+    rosters = []
+    drafts = rb.incomplete_rosters(players, result, cfg)
+    for n, night_name in night_names.items():
+        for rid, rc in instances.items():
+            slot = (n, rid)
+            if rc["run"] > 1 and slot not in result["active_raids"] and slot not in drafts:
+                continue
+            if slot in drafts:
+                d = drafts[slot]
+                rosters.append(
+                    dict(
+                        night=night_name,
+                        night_key=n,
+                        raid_type=rc["raid_type"],
+                        run=rc["run"],
+                        name=rc["name"],
+                        size=rc["size"],
+                        cancelled=True,
+                        incomplete=True,
+                        free=d["free"],
+                        members=[],
+                        groups=[],
+                        score=0,
+                        draft_members=[member(p, r, n, rc["raid_type"]) for p, r in d["members"]],
+                        shortages=d["shortages"],
+                        draft_vacancies=d["vacancies"],
+                        seats_needed=d["seats_needed"],
+                    )
+                )
+                continue
+            members = result["slots"].get(slot, [])
+            if slot in result["cancelled"]:
+                rosters.append(
+                    dict(
+                        night=night_name,
+                        night_key=n,
+                        raid_type=rc["raid_type"],
+                        run=rc["run"],
+                        name=rc["name"],
+                        size=rc["size"],
+                        cancelled=True,
+                        free=result["cancelled"][slot],
+                        groups=[],
+                        members=[],
+                        score=0,
+                    )
+                )
+                continue
+            for p, role in members:
+                assigned[p.idx][n] = dict(
+                    raid=rc["short_name"],
+                    raid_type=rc["raid_type"],
+                    **member(p, role, n, rc["raid_type"]),
+                )
+            groups = []
+            for g, rows in sorted(result["groups"].get(slot, {}).items()):
+                if not rows:
+                    continue
+                gs = sorted(
+                    rows,
+                    key=lambda x: (
+                        {"tank": 0, "healer": 1, "dps": 2}[x[1]],
+                        x[0].cls,
+                        x[0].char.casefold(),
+                    ),
+                )
+                groups.append(
+                    dict(
+                        number=g + 1,
+                        buff_points=rb.party_effects(
+                            rows, gbuffs, cfg["weights"].get("group_buff_base", 1)
+                        )[0],
+                        members=[member(p, r, n, rc["raid_type"]) for p, r in gs],
+                        buffs=[
+                            {"name": name, "providers": who}
+                            for name, who in result["group_buffs"].get((n, rid, g), [])
+                        ],
+                    )
+                )
+            effects = [
+                {
+                    "name": b["name"],
+                    "kind": b.get("kind", "buff"),
+                    "covered": sum(rb.provides(p, b, r) for p, r in members)
+                    >= b.get("needs_count", 1),
+                    "points": rb.raid_buff_score(
+                        members, b, rc["size"], cfg["weights"]["buff_base"]
+                    ),
+                }
+                for b in buffs
+            ]
+            roles = Counter(r for _, r in members)
+            rosters.append(
+                dict(
+                    night=night_name,
+                    night_key=n,
+                    raid_type=rc["raid_type"],
+                    run=rc["run"],
+                    name=rc["name"],
+                    size=rc["size"],
+                    cancelled=False,
+                    members=[member(p, r, n, rc["raid_type"]) for p, r in members],
+                    groups=groups,
+                    roles=dict(roles),
+                    mix=rb.dps_mix(members),
+                    effects=effects,
+                    score=sum(e["points"] for e in effects),
+                    shortages={
+                        role: result["short"].get((n, rid, role), 0)
+                        for role in ("tank", "healer", "dps")
+                    },
+                )
+            )
+            if parse.target_slot(mode, n, rid):
+                rosters[-1]["parse_summary"] = parse.summarize(members, mode)
+    people = []
+    for p in players:
+        a = assigned[p.idx]
+        cells = {}
+        for n in night_names:
+            if n in a:
+                m = a[n]
+                cells[n] = (
+                    f"{m['raid']} — {m['role'].title()} ({m['spec']})"
+                    + (" *" if m["offspec"] else "")
+                    + (
+                        f" [{m['signup_status'].title()} signup]"
+                        if m["signup_status"] in ("tentative", "bench", "late")
+                        else " [No signup — manual override]"
+                        if m["signup_status"] == "unsigned"
+                        else ""
+                    )
+                )
+            elif p.status[n] == "available":
+                cells[n] = "Bench"
+            elif p.status[n] in ("absent_marked", "absent_inferred"):
+                cells[n] = "Unavailable"
+            else:
+                cells[n] = "No signup"
+        possible = any(n1 != n2 and r1 != r2 for n1, r1 in p.avail for n2, r2 in p.avail)
+        both = len({m["raid_type"] for m in a.values()}) == 2
+        people.append(
+            dict(
+                name=p.char,
+                player_id=p.name,
+                eligible=bool(p.avail),
+                placed=bool(a),
+                both=both,
+                both_possible=possible,
+                nights=cells,
+                warnings=p.warnings,
+                low_priority=p.low_priority,
+                rotation_credits=p.rotation_credits,
+                rotation_points=p.rotation_points(
+                    rotation_weights(cfg),
+                    {m["raid_type"] for m in a.values() if m["signup_status"] != "unsigned"},
+                    cfg["raids"],
+                ),
+                signups=[
+                    dict(
+                        night_key=n,
+                        raid_type=t,
+                        status=p.signup_state(n, t),
+                        signed_role=p.for_event(n, t).role,
+                        allowed_roles=p.for_event(n, t).allowed_roles(),
+                        cls=p.for_event(n, t).cls.title(),
+                        spec=p.for_event(n, t).spec.title(),
+                    )
+                    for n, t in sorted(p.avail)
+                ],
+            )
+        )
+    return dict(
+        rosters=rosters,
+        players=people,
+        night_names=night_names,
+        raid_rules=cfg["raids"],
+        scoring_context={
+            "weights": cfg["weights"],
+            "relationships": cfg.get("relationships", {}),
+            "parse_night": cfg.get("parse_night", {}),
+            "bench_rotation_enabled": cfg.get("bench_rotation_enabled", True),
+        },
+        report=report,
+        summary=summary,
+        warnings=warnings,
+        stats=result["solver_passes"],
+        optimal=result["optimal"],
+        assumptions={
+            "cross_role": request.get("cross_role", cfg.get("allow_cross_role", True)),
+            "recruits": request.get("recruits", []),
+        },
+        metrics=dict(
+            raids=sum(not r["cancelled"] for r in rosters),
+            filled=sum(len(r["members"]) for r in rosters),
+            capacity=sum(r["size"] for r in rosters if not r["cancelled"]),
+            placed=sum(p["placed"] for p in people),
+            eligible=sum(p["eligible"] for p in people),
+            both=sum(p["both"] for p in people),
+            both_possible=sum(p["both_possible"] for p in people),
+        ),
+    )
+
+
+def load_signup_rows(request):
+    import raid_helper as rh
+
+    require_signup_mode(request["mode"])
+    cfg = request["config"]
+    lines, warnings = [], []
+    event_sources = {}
+    if request["mode"] == "csv":
+        emit("status", message="Reading signup CSV…", stage=0)
+        rows = read_signup_csv(request["csv_path"])
+        lines = [f"Signup CSV: {request['csv_path']}"]
+    else:
+        events = []
+        refs = request["events"]
+        for i, ref in enumerate(refs, 1):
+            emit("status", message=f"Loading event {i} of {len(refs)}…", stage=0)
+            events.append(rh.load_event(ref))
+        settings = cfg.get("raid_helper", {})
+        rows, lines, warnings = rh.events_to_rows(
+            events,
+            cfg,
+            overrides=settings.get("overrides"),
+            tentative=settings.get("tentative", "include"),
+            spec_overrides=settings.get("spec_overrides"),
+            event_sources=event_sources,
+        )
+    return rows, lines, warnings, event_sources
+
+
+def load_wcl_signups(request):
+    from player_profiles import source_for
+
+    rows, lines, warnings, _event_sources = load_signup_rows(request)
+    return dict(
+        planning_rows=rows,
+        profile_source=source_for(request["mode"], request.get("csv_path", "")),
+        summary=lines,
+        warnings=warnings,
+    )
+
+
+def run(request):
+    import raid_builder as rb
+
+    cfg = request["config"]
+    data = json.loads(config_file("buffs.json").read_text(encoding="utf-8"))
+    b, gb = data["buffs"], data.get("group_buffs", [])
+    rows, lines, warnings, event_sources = load_signup_rows(request)
+    rows = validate_recruits(request.get("recruits", []), rows)
+    from player_profiles import (
+        restrict_low_priority,
+        restrict_overrides,
+        restrict_relationships,
+        source_for,
+    )
+
+    source = source_for(request["mode"], request.get("csv_path", ""))
+    overrides = restrict_overrides(rows, source, request.get("saved_offspecs", {}))
+    low_priority = restrict_low_priority(rows, source, request.get("low_priority_ids", []))
+    import raid_parse as parse
+
+    records = (
+        parse.restrict_records(rows, source, cfg, request.get("wcl_cache", {}))
+        if parse.settings(cfg)
+        else {}
+    )
+    from raid_attendance import load_rotation_credits
+
+    rotation, rotation_warning = load_rotation_credits(rows, source, event_sources, cfg)
+    if rotation_warning:
+        warnings.append(rotation_warning)
+    players = rb.players_from_rows(
+        rows,
+        cfg["nights"],
+        cfg["raids"],
+        allow_cross_role=request.get("cross_role", cfg.get("allow_cross_role", True)),
+        saved_offspecs=overrides,
+        low_priority_ids=low_priority,
+        parse_records=records,
+        rotation_credits=rotation,
+    )
+    if not any(p.avail for p in players):
+        raise ValueError("No eligible signups were found.")
+    pairs = (
+        restrict_relationships(rows, source, request.get("relationship_pairs", []))
+        if cfg.get("relationships", {}).get("enabled", True)
+        else []
+    )
+    result = rb.solve(
+        players,
+        cfg,
+        b,
+        gb,
+        pairs,
+        on_progress=lambda **update: emit("status", **update),
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        print("\n".join(lines))
+        print("\n".join(warnings))
+        print(
+            f"Cross-role flexibility: {'enabled' if request.get('cross_role', cfg.get('allow_cross_role', True)) else 'disabled'}"
+        )
+        for rec in request.get("recruits", []):
+            print(
+                f"PUG: {rec['name']} — {rec['role']} {rec['class']}/{rec['spec']}, {', '.join(rec['availability'])}"
+            )
+        rb.report(players, result, cfg, b, gb)
+    output = serialize_result(
+        rb, players, result, cfg, b, lines, warnings, out.getvalue(), request, gbuffs=gb
+    )
+    output["event_sources"] = event_sources
+    output["planning_rows"] = rows
+    output["planning_buffs"] = data
+    output["relationship_summary"] = result.get("relationship_summary", {})
+    output["relationship_optimization"] = result.get("relationship_optimization", {})
+    output["planning_relationships"] = pairs
+    output["planning_offspecs"] = overrides
+    output["planning_low_priority_ids"] = low_priority
+    output["planning_parse_records"] = records
+    output["planning_rotation_credits"] = rotation
+    output["profile_source"] = source
+    return output
+
+
+def main():
+    try:
+        request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        require_signup_mode(request["mode"])
+        if request.get("operation") == "calculate_recruits":
+            import raid_builder as rb
+            from raid_recruitment import calculate
+
+            cfg = request["config"]
+            players = rb.players_from_rows(
+                request["planning_rows"],
+                cfg["nights"],
+                cfg["raids"],
+                allow_cross_role=request.get("cross_role", cfg.get("allow_cross_role", True)),
+                saved_offspecs=request.get("planning_offspecs", {}),
+                low_priority_ids=request.get("planning_low_priority_ids", []),
+            )
+            emit("recruitment", data=calculate(players, cfg, request["rosters"], emit))
+        elif request.get("operation") == "load_wcl_signups":
+            emit("wcl_signups", data=load_wcl_signups(request))
+        else:
+            result = run(request)
+            emit("result", data=result)
+    except Exception as e:
+        # Include worker errors in the GUI, not as raw console tracebacks.
+        emit("error", message=str(e) or type(e).__name__, detail=traceback.format_exc())
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

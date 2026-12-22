@@ -1,0 +1,88 @@
+{
+  "nights": {
+    "n1": "Night 1 (Tue)",
+    "n2": "Night 2 (Sun)"
+  },
+  "raids": {
+    "10": {
+      "name": "Barrow Deeps (10)",
+      "size": 10,
+      "min_tanks": 2,
+      "max_tanks": 2,
+      "min_healers": 2,
+      "max_healers": 3,
+      "min_dps": 5
+    },
+    "20": {
+      "name": "Hyjal Summit (20)",
+      "size": 20,
+      "min_tanks": 2,
+      "max_tanks": 3,
+      "min_healers": 4,
+      "max_healers": 6,
+      "min_dps": 10
+    }
+  },
+  "weights": {
+    "role_shortfall": 10000,
+    "everyone_placed": 1000,
+    "fill_slot": 300,
+    "both_raids": 80,
+    "bench_rotation_10": 40,
+    "bench_rotation_20": 40,
+    "bench_rotation_both": 40,
+    "buff_base": 40,
+    "flex_penalty": 5,
+    "group_buff_base": 1,
+    "raid_dps_balance": 40,
+    "party_dps_balance": 2,
+    "tank_class_diversity": 80,
+    "healer_class_diversity": 40,
+    "confirmed_signup": 1500,
+    "bench_signup": 1450,
+    "late_signup": 500,
+    "tentative_signup": 0
+  },
+  "solver": {
+    "time_limit_seconds": 300,
+    "seed": 1,
+    "num_workers": 0,
+    "relative_gap": 0.0,
+    "absolute_gap_points": 39,
+    "early_stop": {
+      "enabled": true,
+      "minimum_runtime_seconds": 60,
+      "patience_seconds": 60,
+      "minimum_improvement_points": 40
+    }
+  },
+  "group_size": 5,
+  "raid_helper": {
+    "events": [],
+    "tentative": "include",
+    "overrides": {},
+    "spec_overrides": {},
+    "event_timezone": "America/New_York"
+  },
+  "night_weekdays": {
+    "n1": "Tuesday",
+    "n2": "Sunday"
+  },
+  "allow_cross_role": true,
+  "bench_rotation_enabled": true,
+  "relationships": {
+    "enabled": true,
+    "max_score_loss": 40,
+    "time_limit_seconds": 30
+  },
+  "warcraft_logs": {
+    "profile_import_enabled": true
+  },
+  "parse_night": {
+    "enabled": false,
+    "night": "n1",
+    "raid_type": "20",
+    "metric": "median",
+    "weight": 10
+  }
+}

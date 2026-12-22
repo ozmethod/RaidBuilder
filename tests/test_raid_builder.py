@@ -1,0 +1,6619 @@
+"""Offline release checks. Run: python -m unittest -v tests.test_raid_builder"""
+
+import csv
+import json
+import tempfile
+import unittest
+from collections import Counter
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+import raid_builder as rb
+import raid_helper as rh
+import raid_recruitment as rr
+from player_profiles import ProfileStore, restrict_overrides
+from raid_editor import RosterEditor
+from raid_gui_worker import run, serialize_result, validate_recruits
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def config():
+    return json.loads((ROOT / "config" / "config.json").read_text())
+
+
+def row(i, role, cls, spec, **marks):
+    return dict(
+        player=str(i),
+        character=f"P{i}",
+        role=role,
+        **{"class": cls},
+        spec=spec,
+        **marks,
+    )
+
+
+# Old coverage intentionally exercises the retained code; the release-default
+# tests below explicitly restore the disabled production setting.
+def setUpModule():
+    patch = mock.patch("raid_signup_profiles.CSV_ENABLED", True)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
+class RaidHelperOnly(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch("raid_signup_profiles.CSV_ENABLED", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_legacy_input_rejected_before_open(self):
+        from player_profiles import source_for
+        from raid_gui_worker import load_signup_rows, load_wcl_signups
+        from raid_signup_profiles import read_signup_csv
+
+        request = dict(mode="csv", csv_path="not-a-file", config=config())
+        for call in (
+            lambda: read_signup_csv("not-a-file"),
+            lambda: source_for("csv", "not-a-file"),
+            lambda: load_signup_rows(request),
+            lambda: load_wcl_signups(request),
+        ):
+            with self.assertRaisesRegex(ValueError, "Raid-Helper"):
+                call()
+
+    def test_legacy_profiles_preserved_but_unavailable(self):
+        from player_profiles import active_sources, eligible_identity
+        from player_profiles_ui import active_source_labels
+        from raid_discord import discord_ids
+        from raid_wcl import signup_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "profiles.json"
+            legacy = {"old": {"notes": "keep exactly", "wcl_records": [{"old": True}]}}
+            relations = [{"a": "old", "b": "another", "kind": "prefer"}]
+            doc = dict(
+                version=1,
+                profiles={"csv": legacy, "demo": legacy},
+                relationships={"csv": relations, "demo": relations},
+            )
+            p.write_text(json.dumps(doc))
+            store = ProfileStore(p)
+            self.assertEqual(active_sources(), ("raid-helper",))
+            self.assertEqual(active_source_labels(), {"raid-helper": "Raid-Helper"})
+            r = row(1, "dps", "mage", "fire", n1_10="yes", profile_id_stable="yes")
+            for source in ("csv", "demo"):
+                self.assertIsNone(eligible_identity(r, source))
+                self.assertEqual(signup_targets([r], source, config()), [])
+                with self.assertRaises(ValueError):
+                    store.wcl_cache(source)
+                with self.assertRaises(ValueError):
+                    store.relationship_pairs(source)
+                with self.assertRaises(ValueError):
+                    store.observe([r], source, config()["nights"], config()["raids"])
+            store.observe([r], "raid-helper", config()["nights"], config()["raids"])
+            saved = json.loads(p.read_text())
+            for source in ("csv", "demo"):
+                self.assertEqual(saved["profiles"][source], legacy)
+                self.assertEqual(saved["relationships"][source], relations)
+            self.assertEqual(
+                discord_ids(
+                    dict(
+                        profile_source="csv",
+                        planning_rows=[dict(player="1", discord_id="123456789012345678")],
+                    )
+                ),
+                {},
+            )
+            self.assertEqual(
+                discord_ids(
+                    dict(
+                        profile_source="raid-helper",
+                        planning_rows=[dict(player="123456789012345678", profile_id_stable="yes")],
+                    )
+                ),
+                {"123456789012345678": "123456789012345678"},
+            )
+
+    def test_cli_help_hides_legacy_path(self):
+        import contextlib
+        import io
+        import sys
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["raid_builder.py", "--help"]),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaises(SystemExit) as end:
+                rb.main()
+        self.assertEqual(end.exception.code, 0)
+        self.assertNotIn("csv", output.getvalue().lower())
+        self.assertNotIn("signups]", output.getvalue().lower())
+
+    def test_export_and_browse_are_inert(self):
+        from raid_gui import RaidApp
+
+        fake = mock.Mock()
+        with (
+            mock.patch("raid_gui.filedialog.asksaveasfilename") as save,
+            mock.patch("raid_gui.filedialog.askopenfilename") as open_file,
+        ):
+            RaidApp.export_csv(fake)
+            RaidApp.choose_csv(fake)
+        save.assert_not_called()
+        open_file.assert_not_called()
+
+
+class SharedSignupNormalization(unittest.TestCase):
+    def test_csv_aliases_match_optimizer_and_wcl(self):
+        from raid_signup_profiles import SIGNED, read_signup_csv
+        from raid_wcl import signup_targets
+
+        c = config()
+        rows = [row(i, "d", "mage", "fire", n1_10=mark) for i, mark in enumerate(sorted(SIGNED))]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            with path.open("w", encoding="utf-8-sig", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            self.assertEqual(read_signup_csv(path), rows)
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        targets = signup_targets(rows, "csv", c)
+        self.assertEqual({p.name for p in players if p.avail}, {uid for uid, _ in targets})
+        self.assertTrue(all(target["role"] == "dps" for _, target in targets))
+
+    def test_invalid_input_raises_value_error_not_system_exit(self):
+        c = config()
+        valid = row(1, "dps", "mage", "fire", n1_10="yes")
+        for rows, message in (
+            ([valid, valid], "Duplicate player row"),
+            ([dict(valid, role="bad")], "Unknown role"),
+            ([dict(valid, n1_10_role="bad")], "Unknown role"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    rb.players_from_rows(rows, c["nights"], c["raids"])
+
+    def test_gui_class_options_follow_profile_validation(self):
+        from player_profiles import validate_offspecs
+        from raid_gui import CLASSES
+
+        for role, choices in CLASSES.items():
+            for cls, spec in choices:
+                mapping = {cls.lower(): {role.lower(): spec.lower()}}
+                self.assertEqual(validate_offspecs(mapping), mapping)
+
+
+class WarcraftLogs(unittest.TestCase):
+    def target(self, role="dps", cls="mage", spec="fire", raid="10"):
+        return dict(signup_name="Alias", **{"class": cls}, spec=spec, role=role, raid_type=raid)
+
+    def client(self, payload):
+        from raid_wcl import WCLClient
+
+        transport = mock.Mock(side_effect=[{"access_token": "test-token"}, payload])
+        return WCLClient("id", "secret", transport), transport
+
+    def payload(self, cls=4, rankings=None):
+        if rankings is None:
+            rankings = dict(
+                rankings=[{"totalKills": 3}],
+                bestPerformanceAverage=94.5,
+                medianPerformanceAverage=72.3,
+            )
+        return {
+            "data": {
+                "characterData": {
+                    "character": {
+                        "id": 123,
+                        "name": "Real Name",
+                        "classID": cls,
+                        "zoneRankings": rankings,
+                    }
+                }
+            }
+        }
+
+    def test_private_credentials_first_launch_save_load_and_empty(self):
+        from raid_wcl import (
+            CREDENTIALS_FILE,
+            CREDENTIALS_TEST_MARKER,
+            load_local_credentials,
+            local_credentials_enabled,
+            save_local_credentials,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dev").mkdir()
+            (root / "data").mkdir()
+            path = root / "data" / CREDENTIALS_FILE
+            (root / "dev" / CREDENTIALS_TEST_MARKER).touch()
+            self.assertTrue(local_credentials_enabled(root))
+            self.assertEqual(load_local_credentials(root, {}), ("", "", ""))
+            self.assertFalse(path.exists())
+            for raw in ("", "  \n", "{}", '{"client_id":"","client_secret":""}'):
+                path.write_text(raw, encoding="utf-8")
+                self.assertEqual(load_local_credentials(root, {}), ("", "", ""))
+            save_local_credentials("example-id", "example-secret", root)
+            saved = path.read_text()
+            self.assertEqual(json.loads(saved)["format"], "fernet-v1")
+            self.assertIn("encrypted_credentials", json.loads(saved))
+            self.assertNotIn("example-id", saved)
+            self.assertNotIn("example-secret", saved)
+            self.assertEqual(load_local_credentials(root, {}), ("example-id", "example-secret", ""))
+            self.assertEqual(
+                sorted(p.name for p in (root / "data").iterdir()),
+                [CREDENTIALS_FILE],
+            )
+            save_local_credentials("", "", root)
+            self.assertEqual(load_local_credentials(root, {}), ("", "", ""))
+
+    def test_private_credentials_malformed_recovery_and_deployment_disabled(self):
+        from raid_wcl import (
+            CREDENTIALS_FILE,
+            CREDENTIALS_TEST_MARKER,
+            load_local_credentials,
+            local_credentials_enabled,
+            save_local_credentials,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dev").mkdir()
+            (root / "data").mkdir()
+            path = root / "data" / CREDENTIALS_FILE
+            (root / "dev" / CREDENTIALS_TEST_MARKER).touch()
+            for raw in ("not JSON", "[]", '{"client_id":42}', '{"client_secret":null}'):
+                path.write_text(raw, encoding="utf-8")
+                ident, secret, warning = load_local_credentials(root, {})
+                self.assertEqual((ident, secret), ("", ""))
+                self.assertIn("Malformed", warning)
+                self.assertNotIn(raw, warning)
+            save_local_credentials("example-id", "example-secret", root)
+            expected = path.read_bytes()
+            (root / "dev" / CREDENTIALS_TEST_MARKER).unlink()
+            self.assertFalse(local_credentials_enabled(root))
+            self.assertEqual(load_local_credentials(root, {}), ("", "", ""))
+            with self.assertRaises(ValueError):
+                save_local_credentials("changed", "changed", root)
+            self.assertEqual(path.read_bytes(), expected)
+            env = dict(WCL_CLIENT_ID="env-id", WCL_CLIENT_SECRET="env-secret")
+            self.assertEqual(load_local_credentials(root, env), ("env-id", "env-secret", ""))
+
+    def test_credential_encryption_migration_and_tampering(self):
+        import base64
+
+        from raid_wcl import (
+            CREDENTIALS_FILE,
+            CREDENTIALS_TEST_MARKER,
+            load_local_credentials,
+            save_local_credentials,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dev").mkdir()
+            (root / "data").mkdir()
+            path = root / "data" / CREDENTIALS_FILE
+            (root / "dev" / CREDENTIALS_TEST_MARKER).touch()
+            old = json.dumps(dict(client_id="example-id", client_secret="example-secret"))
+            path.write_text(old)
+            ident, secret, warning = load_local_credentials(root, {})
+            self.assertEqual((ident, secret), ("example-id", "example-secret"))
+            self.assertIn("unencrypted", warning)
+            self.assertEqual(path.read_text(), old)
+            save_local_credentials(ident, secret, root)
+            first = path.read_bytes()
+            self.assertEqual(load_local_credentials(root, {}), (ident, secret, ""))
+            save_local_credentials(ident, secret, root)
+            self.assertNotEqual(first, path.read_bytes())
+            encoded = json.loads(path.read_text())["encrypted_credentials"]
+            modified = bytearray(base64.urlsafe_b64decode(encoded))
+            modified[-1] ^= 1  # Alter the authentication tag of an otherwise valid token.
+            for broken in (
+                dict(
+                    format="fernet-v1",
+                    encrypted_credentials=base64.urlsafe_b64encode(modified).decode(),
+                ),
+                dict(format="fernet-v1", encrypted_credentials="damaged"),
+                dict(format="unknown", encrypted_credentials="damaged"),
+                dict(format="fernet-v1", encrypted_credentials=None),
+                dict(format="fernet-v1", client_id=ident, client_secret=secret),
+            ):
+                path.write_text(json.dumps(broken))
+                a, b, warning = load_local_credentials(root, {})
+                self.assertEqual((a, b), ("", ""))
+                self.assertIn("Malformed", warning)
+                self.assertNotIn(secret, warning)
+            save_local_credentials("üser", "secret 🔑", root)
+            self.assertEqual(load_local_credentials(root, {}), ("üser", "secret 🔑", ""))
+
+    def test_private_credentials_ui_save_explicit(self):
+        from raid_wcl_ui import WCLDialog
+
+        dialog = WCLDialog.__new__(WCLDialog)
+        dialog.client_id = mock.Mock()
+        dialog.client_id.get.return_value = "example-id"
+        dialog.secret = mock.Mock()
+        dialog.secret.get.return_value = "example-secret"
+        dialog.credential_status = mock.Mock()
+        dialog.window = mock.Mock()
+        with (
+            mock.patch("raid_wcl_ui.save_local_credentials") as save,
+            mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=False) as confirm,
+        ):
+            dialog.save_credentials()
+            save.assert_not_called()
+            dialog.credential_status.set.assert_not_called()
+            self.assertIn("encrypted using a shared application key", confirm.call_args.args[1])
+            self.assertIn("casual inspection", confirm.call_args.args[1])
+            self.assertEqual(confirm.call_args.kwargs["default"], "no")
+            self.assertEqual(confirm.call_args.kwargs["icon"], "warning")
+            self.assertIs(confirm.call_args.kwargs["parent"], dialog.window)
+            confirm.return_value = True
+            dialog.save_credentials()
+            save.assert_called_once_with("example-id", "example-secret")
+            self.assertIn("Saved locally", dialog.credential_status.set.call_args.args[0])
+            save.side_effect = OSError("write error")
+            dialog.save_credentials()
+            self.assertIn("Could not save", dialog.credential_status.set.call_args.args[0])
+            self.assertEqual(confirm.call_count, 3)
+
+    def test_forever_urls_and_scope(self):
+        from raid_wcl import character_id, signup_targets
+
+        self.assertEqual(
+            character_id("https://forever.warcraftlogs.com/character/id/123?zone=3003"),
+            123,
+        )
+        for bad in (
+            "https://www.warcraftlogs.com/character/id/123",
+            "https://evil.test/character/id/123",
+            "0",
+            "-1",
+            "https://forever.warcraftlogs.com.evil/character/id/123",
+        ):
+            with self.assertRaises(ValueError):
+                character_id(bad)
+        c = config()
+        rows = [
+            row(
+                1,
+                "dps",
+                "hunter",
+                "survival",
+                n1_10="yes",
+                n2_20="yes",
+                n2_20_spec="marksman",
+                profile_id_stable="yes",
+            ),
+            row(2, "dps", "mage", "fire", n1_10="yes", profile_id_stable="no"),
+            row(
+                3,
+                "healer",
+                "shaman",
+                "restoration",
+                n1_10="yes",
+                hypothetical="yes",
+                profile_id_stable="yes",
+            ),
+            row(4, "dps", "mage", "fire", n1_10="ABSENT", profile_id_stable="yes"),
+        ]
+        targets = signup_targets(rows, "raid-helper", c)
+        self.assertEqual(
+            {(uid, t["raid_type"], t["spec"]) for uid, t in targets},
+            {("1", "10", "marksmanship"), ("1", "20", "marksmanship")},
+        )
+        self.assertEqual(signup_targets(rows, "demo", c), [])
+
+    def test_named_forever_url_spaces_and_id_compatibility(self):
+        from raid_wcl import character_reference
+
+        root = "https://forever.warcraftlogs.com/character/us/normal/"
+        expected = dict(name="ozzy blinks", serverSlug="normal", serverRegion="US")
+        self.assertEqual(character_reference(root + "ozzy blinks"), expected)
+        self.assertEqual(character_reference(root + "ozzy%20blinks?zone=3003#rankings"), expected)
+        self.assertEqual(character_reference(root + "ozzy%20blinks/"), expected)
+        self.assertEqual(character_reference("123"), 123)
+        self.assertEqual(
+            character_reference("https://forever.warcraftlogs.com/character/id/123?zone=3003"),
+            123,
+        )
+        for bad in (
+            root + "name%2Fother",
+            root + "name%00",
+            root + "name%ZZ",
+            root + "name%2520other",
+            "https://forever.warcraftlogs.com.evil/character/us/normal/ozzy%20blinks",
+            "https://www.warcraftlogs.com/character/us/normal/ozzy%20blinks",
+            "http://forever.warcraftlogs.com/character/us/normal/ozzy%20blinks",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                character_reference(bad)
+
+    def test_named_url_resolves_to_verified_numeric_id(self):
+        from raid_wcl import API_URL, WCLError
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/ozzy%20blinks"
+        data = {
+            "data": {
+                "characterData": {"character": {"id": 456, "name": "Ozzy Blinks", "classID": 4}}
+            }
+        }
+        client, transport = self.client(data)
+        self.assertEqual(
+            client.resolve(url, self.target()),
+            dict(id=456, name="Ozzy Blinks", server="normal", region="US"),
+        )
+        self.assertEqual(transport.call_args.args[0], API_URL)
+        self.assertEqual(
+            json.loads(transport.call_args.args[1])["variables"],
+            dict(name="ozzy blinks", serverSlug="normal", serverRegion="US"),
+        )
+        self.assertEqual(transport.call_args.args[2]["Authorization"], "Bearer test-token")
+        for character in (
+            {"id": 456, "name": "Ozzy Blinks", "classID": 7},
+            {"id": 456, "name": "Wrong Name", "classID": 4},
+            {"id": 0, "name": "Ozzy Blinks", "classID": 4},
+        ):
+            client, _ = self.client({"data": {"characterData": {"character": character}}})
+            with self.assertRaises(WCLError):
+                client.resolve(url, self.target())
+
+    def test_named_url_exact_case_retry_and_diagnostics(self):
+        from raid_wcl import WCLClient, WCLError
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/ozzy%20blinks"
+        miss = {"data": {"characterData": {"character": None}}}
+        hit = {
+            "data": {
+                "characterData": {"character": {"id": 456, "name": "Ozzy Blinks", "classID": 4}}
+            }
+        }
+        transport = mock.Mock(side_effect=[{"access_token": "test-token"}, miss, hit])
+        client = WCLClient("client-id", "secret", transport)
+        self.assertEqual(client.resolve(url, self.target())["id"], 456)
+        self.assertEqual(
+            json.loads(transport.call_args.args[1])["variables"],
+            dict(name="Ozzy Blinks", serverSlug="normal", serverRegion="us"),
+        )
+        transport = mock.Mock(side_effect=[{"access_token": "test-token"}, miss, miss])
+        with self.assertRaisesRegex(WCLError, "no existing character links"):
+            WCLClient("client-id", "secret", transport).resolve(url, self.target())
+        client, _ = self.client({"errors": [{"message": "Unknown server slug"}]})
+        with self.assertRaisesRegex(WCLError, "Unknown server slug"):
+            client.resolve(url, self.target())
+
+    def test_api_discovery_uses_verified_existing_link(self):
+        from raid_wcl import WCLClient
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/example%20mage"
+        miss = {"data": {"characterData": {"character": None}}}
+        char = dict(
+            id=123,
+            name="Example Mage",
+            classID=4,
+            server=dict(
+                id=9,
+                name="Normal",
+                slug="normal-forever",
+                region=dict(slug="us", compactName="US"),
+            ),
+            guilds=[],
+        )
+        metadata = {"data": {"characterData": {"c0": char}}}
+        transport = mock.Mock(side_effect=[{"access_token": "test-token"}, miss, miss, metadata])
+        result = WCLClient("client-id", "secret", transport).resolve(
+            url, self.target(), known_ids=[123, 123]
+        )
+        self.assertEqual(result["id"], 123)
+        sent = json.loads(transport.call_args.args[1])
+        self.assertEqual(sent["variables"], dict(id0=123))
+        self.assertIn("server { id name slug region { slug compactName } }", sent["query"])
+
+    def test_api_discovery_retries_only_actual_server_slug(self):
+        from raid_wcl import WCLClient
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/example%20mage"
+        miss = {"data": {"characterData": {"character": None}}}
+        seed = dict(
+            id=123,
+            name="Seed",
+            classID=4,
+            server=dict(
+                id=9,
+                name="Normal",
+                slug="normal-forever",
+                region=dict(slug="us", compactName="US"),
+            ),
+            guilds=[],
+        )
+        metadata = {"data": {"characterData": {"c0": seed}}}
+        hit = {
+            "data": {"characterData": {"character": dict(id=456, name="Example Mage", classID=4)}}
+        }
+        transport = mock.Mock(
+            side_effect=[{"access_token": "test-token"}, miss, miss, metadata, hit]
+        )
+        result = WCLClient("client-id", "secret", transport).resolve(
+            url, self.target(), known_ids=[123]
+        )
+        self.assertEqual(result["id"], 456)
+        self.assertEqual(
+            json.loads(transport.call_args.args[1])["variables"],
+            dict(name="example mage", serverSlug="normal-forever", serverRegion="us"),
+        )
+
+    def test_api_discovery_guild_pagination_exact_match_and_conflicts(self):
+        from raid_wcl import WCLClient, WCLError
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/example%20mage"
+        miss = {"data": {"characterData": {"character": None}}}
+        server = dict(id=9, name="Normal", slug="normal", region=dict(slug="us", compactName="US"))
+        seed = dict(
+            id=123,
+            name="Seed",
+            classID=4,
+            server=server,
+            guilds=[dict(id=11, name="Guild")],
+        )
+        match = dict(id=456, name="Example Mage", classID=4, server=server)
+        wrong = dict(match, id=321, server=dict(server, region=dict(slug="eu", compactName="EU")))
+        metadata = {"data": {"characterData": {"c0": seed}}}
+
+        def page(rows, more):
+            return {"data": {"characterData": {"characters": dict(data=rows, has_more_pages=more)}}}
+
+        for final, valid in (
+            ([match], True),
+            ([match, dict(match, id=457)], False),
+            ([wrong], False),
+        ):
+            transport = mock.Mock(
+                side_effect=[
+                    {"access_token": "test-token"},
+                    miss,
+                    miss,
+                    metadata,
+                    miss,
+                    page([wrong], True),
+                    page(final, False),
+                ]
+            )
+            client = WCLClient("client-id", "secret", transport)
+            if valid:
+                self.assertEqual(client.resolve(url, self.target(), known_ids=[123])["id"], 456)
+            else:
+                with self.assertRaises(WCLError):
+                    client.resolve(url, self.target(), known_ids=[123])
+            self.assertEqual(
+                json.loads(transport.call_args.args[1])["variables"],
+                dict(guild=11, page=2),
+            )
+
+    def test_api_discovery_does_not_search_unrelated_realm(self):
+        from raid_wcl import WCLClient, WCLError
+
+        url = "https://forever.warcraftlogs.com/character/us/normal/example%20mage"
+        miss = {"data": {"characterData": {"character": None}}}
+        seed = dict(
+            id=123,
+            name="Seed",
+            classID=4,
+            server=dict(
+                id=9,
+                name="Normal",
+                slug="normal",
+                region=dict(slug="eu", compactName="EU"),
+            ),
+            guilds=[dict(id=11, name="Guild")],
+        )
+        metadata = {"data": {"characterData": {"c0": seed}}}
+        transport = mock.Mock(side_effect=[{"access_token": "test-token"}, miss, miss, metadata])
+        with self.assertRaisesRegex(WCLError, "none matched requested realm"):
+            WCLClient("client-id", "secret", transport).resolve(url, self.target(), known_ids=[123])
+        self.assertEqual(transport.call_count, 4)
+
+    def test_ranking_errors_expose_context_and_continue_local_failures(self):
+        from raid_wcl import WCLError
+
+        for message, stop in (
+            ("Invalid specialization for character", False),
+            ("Rate limit reached", True),
+            ("No database points remaining", True),
+            ("No application points remaining", True),
+            ("Cannot query field zoneRankings", True),
+        ):
+            client, _ = self.client(
+                {
+                    "data": {"characterData": {"character": {"name": "Real Name"}}},
+                    "errors": [{"message": message + " test-token secret"}],
+                }
+            )
+            with self.assertRaises(WCLError) as result:
+                client.fetch(123, self.target(raid="20"))
+            detail = str(result.exception)
+            for expected in (
+                "Alias",
+                "Real Name",
+                "ID 123",
+                "Hyjal Summit",
+                "Mage / Fire",
+                "metric DPS",
+                message,
+            ):
+                self.assertIn(expected, detail)
+            self.assertNotIn("test-token", detail)
+            self.assertNotIn("secret", detail)
+            self.assertEqual(result.exception.stop, stop)
+
+    def test_metadata_cache_reuses_successes_until_expiry_and_isolates_credentials(
+        self,
+    ):
+        from raid_wcl import REPORT_CACHE_SECONDS, WCLClient, WCLRequestCache
+
+        clock = [10.0]
+        cache = WCLRequestCache(clock=lambda: clock[0])
+        code = "AbCdEfGh12345678"
+        payload = {
+            "data": {
+                "reportData": {
+                    "report": dict(
+                        code=code,
+                        title="Raid",
+                        zone=dict(id=3003, name="Barrow Deeps"),
+                        rankedCharacters=[dict(id=7, name="Mage", classID=4)],
+                    )
+                }
+            }
+        }
+        a = mock.Mock(side_effect=[{"access_token": "a"}, payload])
+        first = WCLClient("id", "secret", a, cache=cache).report_characters(code)
+        first["characters"][0]["name"] = "mutated"
+        b = mock.Mock()
+        second = WCLClient("id", "secret", b, cache=cache).report_characters(code)
+        self.assertEqual(second["characters"][0]["name"], "Mage")
+        b.assert_not_called()
+        for user, enabled in (("new-id", True), ("id", False)):
+            req = mock.Mock(side_effect=[{"access_token": "t"}, payload])
+            self.assertEqual(
+                WCLClient(
+                    user, "secret", req, cache=cache, cache_metadata=enabled
+                ).report_characters(code)["characters"][0]["name"],
+                "Mage",
+            )
+            self.assertEqual(req.call_count, 2)
+        clock[0] += REPORT_CACHE_SECONDS + 1
+        req = mock.Mock(side_effect=[{"access_token": "t"}, payload])
+        WCLClient("id", "secret", req, cache=cache).report_characters(code)
+        self.assertEqual(req.call_count, 2)
+
+    def test_metadata_errors_not_cached_and_guild_pages_have_distinct_keys(self):
+        from raid_wcl import GUILD_CHARACTERS_QUERY, WCLClient, WCLRequestCache
+
+        cache = WCLRequestCache()
+        bad = {"errors": [{"message": "No database points remaining"}]}
+        page = {"data": {"characterData": {"characters": {"has_more_pages": True, "data": []}}}}
+        transport = mock.Mock(side_effect=[{"access_token": "x"}, bad, page, page])
+        client = WCLClient("id", "secret", transport, cache=cache)
+        self.assertEqual(client._graphql(GUILD_CHARACTERS_QUERY, dict(guild=11, page=1)), bad)
+        self.assertEqual(client._graphql(GUILD_CHARACTERS_QUERY, dict(guild=11, page=1)), page)
+        self.assertEqual(client._graphql(GUILD_CHARACTERS_QUERY, dict(guild=11, page=1)), page)
+        self.assertEqual(transport.call_count, 3)
+        client._graphql(GUILD_CHARACTERS_QUERY, dict(guild=11, page=2))
+        self.assertEqual(transport.call_count, 4)
+
+    def test_duplicate_rank_queries_share_result_and_forced_refresh_bypasses_shared_cache(
+        self,
+    ):
+        from raid_wcl import WCLClient, WCLRequestCache
+
+        cache = WCLRequestCache()
+        t = self.target()
+        transport = mock.Mock(side_effect=[{"access_token": "a"}, self.payload(), self.payload()])
+        c = WCLClient("id", "secret", transport, cache=cache)
+        first = c.fetch(123, t)
+        second = c.fetch(123, dict(t, signup_name="Another alias"))
+        self.assertEqual(first, second)
+        self.assertTrue(c.last_cache_hit)
+        self.assertEqual(transport.call_count, 2)
+        c.fetch(123, self.target(raid="20"))
+        self.assertEqual(transport.call_count, 3)
+        b = mock.Mock()
+        cached = WCLClient("id", "secret", b, cache=cache).fetch(123, t, reuse_recent=True)
+        self.assertEqual(cached["updated_at"], first["updated_at"])
+        b.assert_not_called()
+        forced = mock.Mock(side_effect=[{"access_token": "b"}, self.payload()])
+        WCLClient("id", "secret", forced, cache=cache).fetch(123, t, reuse_recent=False)
+        self.assertEqual(forced.call_count, 2)
+
+    def test_recent_parse_requires_fresh_verified_matching_score(self):
+        from datetime import timedelta
+
+        from raid_wcl import RECENT_PARSE_SECONDS, recent_parse
+
+        t = self.target()
+        client, _ = self.client(self.payload())
+        score = client.fetch(123, t)
+        now = datetime.fromisoformat(score["updated_at"])
+        self.assertTrue(recent_parse(score, t, now))
+        self.assertEqual(RECENT_PARSE_SECONDS, 24 * 60 * 60)
+        self.assertTrue(recent_parse(score, t, now + timedelta(hours=23, minutes=59)))
+        self.assertFalse(recent_parse(score, t, now + timedelta(seconds=RECENT_PARSE_SECONDS)))
+        self.assertFalse(recent_parse(score, t, now - timedelta(seconds=1)))
+        self.assertFalse(recent_parse(dict(score, verified_class=None), t, now))
+        self.assertFalse(recent_parse(score, self.target(raid="20"), now))
+
+    def refresh_dialog(self, records, reuse):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.running = False
+        d.buttons = []
+        d.close_btn = mock.Mock()
+        d.progress = mock.Mock()
+        d.body = mock.Mock()
+        d.status = mock.Mock()
+        d.window = mock.Mock()
+        d.render = mock.Mock()
+        d.errors = {}
+        d.source = "csv"
+        d.targets = [
+            (str(i), dict(self.target(), signup_name=f"Player {i}")) for i in range(len(records))
+        ]
+        d.store = mock.Mock()
+        d.store.wcl_record.side_effect = lambda source, uid, target: records[int(uid)]
+        d.new_client = mock.Mock()
+        d.reuse_recent = mock.Mock()
+        d.reuse_recent.get.return_value = reuse
+        return d
+
+    def test_quota_exhaustion_stops_batch_and_preserves_saved_rows(self):
+        from raid_wcl import WCLQuotaError
+
+        client, _ = self.client(self.payload())
+        score = client.fetch(123, self.target())
+        d = self.refresh_dialog([dict(character_id=i + 1, score=None) for i in range(4)], False)
+        c = d.new_client.return_value
+        c.last_cache_hit = False
+        c.fetch.side_effect = [
+            score,
+            WCLQuotaError("No database points remaining"),
+            AssertionError("Must not continue"),
+        ]
+        with mock.patch("raid_wcl_ui.threading.Thread") as thread:
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.refresh(True)
+            d.poll()
+        self.assertEqual(c.fetch.call_count, 2)
+        d.store.save_wcl_score.assert_called_once()
+        self.assertEqual((d.saved, d.failed, d.completed, d.total), (1, 1, 2, 4))
+        self.assertIn("No database points remaining", d.errors[1])
+        self.assertIn("quota exhausted", d.status.set.call_args.args[0])
+        self.assertIn("2 not attempted", d.status.set.call_args.args[0])
+
+    def test_refresh_recent_rows_skipped_unless_user_forces(self):
+        client, _ = self.client(self.payload())
+        score = client.fetch(123, self.target())
+        d = self.refresh_dialog([dict(character_id=123, score=score)], True)
+        d.refresh(True)
+        d.new_client.assert_not_called()
+        self.assertIn("No API requests", d.status.set.call_args.args[0])
+        d.reuse_recent.get.return_value = False
+        c = d.new_client.return_value
+        c.fetch.return_value = score
+        c.last_cache_hit = False
+        with mock.patch("raid_wcl_ui.threading.Thread") as thread:
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.refresh(True)
+            d.poll()
+        c.fetch.assert_called_once_with(123, d.targets[0][1], reuse_recent=False)
+        d.store.save_wcl_score.assert_called_once()
+
+    def test_player_parse_summary_uses_exact_raid_scores_and_identity(self):
+        from raid_wcl_ui import parse_table_columns, parse_table_summary
+
+        t = self.target()
+        t2 = self.target(raid="20")
+        targets = [("1", t), ("1", t2), ("2", t), ("3", self.target(spec="frost"))]
+        records = [
+            dict(
+                character_id=1,
+                score=dict(status="ok", median=9.0, best=21.0, character_name="Mage"),
+            ),
+            dict(
+                character_id=1,
+                score=dict(status="ok", median=81.0, best=89.0, character_name="Mage"),
+            ),
+            None,
+            dict(
+                character_id=3,
+                score=dict(status="no_logs", median=None, best=None, character_name="Frost"),
+            ),
+        ]
+        rows = {
+            iid: (indices, values)
+            for iid, indices, values in parse_table_summary(targets, records, {1: "timeout"})
+        }
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows["p:1"][0], [0, 1])
+        self.assertEqual(rows["p:1"][1][2:4], ("9.0 / 21.0", "81.0 / 89.0"))
+        self.assertIn("failed", rows["p:1"][1][-1])
+        self.assertNotEqual(rows["p:1"][1][0], rows["p:2"][1][0])
+        self.assertEqual(rows["p:2"][1][2:4], ("Unlinked", "—"))
+        self.assertEqual(rows["p:3"][1][2:4], ("No logs", "—"))
+        self.assertNotIn("Raid", [label for _, label, _ in parse_table_columns()])
+
+    def test_player_parse_summary_never_picks_best_alt_and_supports_future_zones(self):
+        from raid_wcl import ZONES, target_key
+        from raid_wcl_ui import parse_table_columns, parse_table_summary
+
+        zones = dict(ZONES, future=(9999, 20, "Future Raid"))
+        t = self.target()
+        alt = self.target(spec="frost")
+        future = dict(t, raid_type="future")
+        targets = [("1", t), ("1", alt), ("1", future)]
+        records = [
+            dict(
+                character_id=1,
+                score=dict(status="ok", median=50, best=60, character_name="One"),
+            ),
+            dict(
+                character_id=2,
+                score=dict(status="ok", median=99, best=100, character_name="Alt"),
+            ),
+            dict(
+                character_id=1,
+                score=dict(status="ok", median=45, best=66, character_name="One"),
+            ),
+        ]
+        [(iid, indices, values)] = parse_table_summary(
+            targets, records, {}, [("1", target_key(t))], zones
+        )
+        self.assertEqual(iid, "p:1")
+        self.assertEqual(indices, [0, 1, 2])
+        self.assertEqual(values[2:5], ("Multiple", "—", "45.0 / 66.0"))
+        self.assertIn("Multiple", values[1])
+        self.assertEqual(
+            [label for _, label, _ in parse_table_columns(zones=zones)][2:],
+            ["BD Med/Best", "HS Med/Best", "FR Med/Best", "Status"],
+        )
+
+    def test_player_parse_table_sorts_numeric_with_missing_last(self):
+        from raid_wcl_ui import parse_sort_rows
+
+        rows = [
+            ("a", [0], ("9.1",)),
+            ("b", [1], ("100.0",)),
+            ("c", [2], ("Multiple",)),
+            ("d", [3], ("—",)),
+        ]
+        self.assertEqual(
+            [r[0] for r in parse_sort_rows(rows, 0, numeric=True)], ["a", "b", "c", "d"]
+        )
+        self.assertEqual(
+            [r[0] for r in parse_sort_rows(rows, 0, reverse=True, numeric=True)],
+            ["b", "a", "c", "d"],
+        )
+
+    def test_combined_parse_table_formats_partial_scores_and_sorts(self):
+        from raid_wcl_ui import parse_sort_rows, parse_table_summary
+
+        scores = [
+            (9.1, 20),
+            (100, 100),
+            (9.1, 24),
+            (9.1, None),
+            (None, 95),
+            (None, None),
+        ]
+        targets = [(str(i), self.target()) for i in range(len(scores) + 1)]
+        records = [
+            dict(
+                character_id=i + 1,
+                score=dict(status="ok", median=median, best=best, character_name="Mage"),
+            )
+            for i, (median, best) in enumerate(scores)
+        ] + [None]
+        rows = parse_table_summary(targets, records, {})
+        self.assertEqual(
+            {iid: values[2] for iid, _, values in rows},
+            {
+                "p:0": "9.1 / 20.0",
+                "p:1": "100.0 / 100.0",
+                "p:2": "9.1 / 24.0",
+                "p:3": "9.1 / —",
+                "p:4": "— / 95.0",
+                "p:5": "— / —",
+                "p:6": "Unlinked",
+            },
+        )
+        self.assertEqual(
+            [r[0] for r in parse_sort_rows(rows, 2, combined=True)],
+            ["p:0", "p:2", "p:3", "p:1", "p:4", "p:5", "p:6"],
+        )
+        self.assertEqual(
+            [r[0] for r in parse_sort_rows(rows, 2, reverse=True, combined=True)],
+            ["p:1", "p:2", "p:0", "p:3", "p:4", "p:5", "p:6"],
+        )
+
+    def test_summary_refresh_only_selected_players_underlying_records(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = self.refresh_dialog([dict(character_id=i + 1, score=None) for i in range(3)], False)
+        d.row_groups = {"p:1": [0, 2], "p:2": [1]}
+        d.tree = mock.Mock()
+        d.tree.selection.return_value = ("p:1",)
+        c = d.new_client.return_value
+        c.fetch.return_value = self.client(self.payload())[0].fetch(123, self.target())
+        c.last_cache_hit = False
+        with mock.patch("raid_wcl_ui.threading.Thread") as thread:
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            WCLDialog.refresh(d, False)
+            d.poll()
+        self.assertEqual([call.args[0] for call in c.fetch.call_args_list], [1, 3])
+        self.assertEqual(d.store.save_wcl_score.call_count, 2)
+
+    def test_detail_refresh_all_only_refreshes_focused_players(self):
+        d = self.refresh_dialog([dict(character_id=i + 1, score=None) for i in range(3)], False)
+        d.detailed_view = True
+        d.detail_uids = {"1"}
+        c = d.new_client.return_value
+        c.fetch.return_value = self.client(self.payload())[0].fetch(123, self.target())
+        c.last_cache_hit = False
+        with mock.patch("raid_wcl_ui.threading.Thread") as thread:
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.refresh(True)
+            d.poll()
+        self.assertEqual([call.args[0] for call in c.fetch.call_args_list], [2])
+        self.assertEqual(d.store.save_wcl_score.call_count, 1)
+
+    def test_wcl_player_summary_and_detail_view_live_tk(self):
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            from types import SimpleNamespace
+
+            from raid_gui import configure_style
+            from raid_wcl import signup_targets, target_key
+            from raid_wcl_ui import WCLDialog
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        callback_errors = []
+        root.report_callback_exception = lambda *error: callback_errors.append(error)
+        try:
+            configure_style(root)
+            c = config()
+            rows = [
+                row(1, "dps", "mage", "fire", n1_10="yes", n2_20="yes"),
+                row(2, "dps", "mage", "fire", n1_10="yes"),
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                store = ProfileStore(Path(tmp) / "profiles.json")
+                history = [row(3, "dps", "mage", "fire", n1_10="yes")]
+                store.observe(rows + history, "csv", c["nights"], c["raids"])
+                for uid, t in signup_targets(rows + history, "csv", c):
+                    store.link_wcl("csv", uid, t, int(uid) + 120)
+                app = SimpleNamespace(
+                    root=root, profile_store=store, update_calculate_button=lambda: None
+                )
+                with mock.patch("raid_wcl_ui.load_local_credentials", return_value=("", "", "")):
+                    d = WCLDialog(app, dict(profile_source="csv", planning_rows=rows), c)
+                root.update()
+                self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
+                self.assertEqual(len(d.tree["columns"]), 5)
+                self.assertFalse(hasattr(d, "include_profiles"))
+                self.assertEqual({uid for uid, _ in d.week_targets}, {"1", "2"})
+                self.assertEqual(
+                    len(d.targets), len({(uid, target_key(t)) for uid, t in d.targets})
+                )
+                self.assertIn("Profile only", d.tree.item("p:3", "values")[-1])
+                # The historical profile is visible but does not modify real signup targets.
+                self.assertEqual(d.week_targets, signup_targets(rows, "csv", c))
+                d.tree.selection_set("p:1")
+                selected = d.selections()
+                self.assertEqual(len(selected), 2)
+                d.sort_by("10:med_best")
+                self.assertEqual(d.selections(), selected)
+                # Double-click opens the actual profile for the clicked identity, not
+                # the detail table or the first of several selected players.
+                from player_profiles_ui import ProfilesDialog
+
+                opened = []
+
+                def open_profile(*args, **kwargs):
+                    dialog = ProfilesDialog(*args, **kwargs)
+                    opened.append(dialog)
+                    return dialog
+
+                d.tree.selection_set("p:1", "p:2")
+                d.tree.see("p:2")
+                root.update()
+                _, y, _, h = d.tree.bbox("p:2")
+                with mock.patch("player_profiles_ui.ProfilesDialog", side_effect=open_profile):
+                    self.assertEqual(d.open_player_profile(SimpleNamespace(y=y + h // 2)), "break")
+                profile = opened[0]
+                root.update()
+                self.assertEqual(profile.key, ("csv", "2"))
+                self.assertEqual(profile.items[profile.tree.selection()[0]], ("csv", "2"))
+                self.assertEqual(profile.window.grab_current(), profile.window)
+                self.assertIn("122", profile.parses.get("1.0", "end"))
+                self.assertFalse(d.detailed_view)
+                self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
+                profile.notes.insert("1.0", "Test from WCL")
+                profile.save()
+                profile.close()
+                root.update()
+                self.assertEqual(store.data["csv"]["2"]["notes"], "Test from WCL")
+                self.assertEqual(d.window.grab_current(), d.window)
+                self.assertFalse(d.detailed_view)
+                self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
+                d.tree.selection_set("p:1")
+                d.toggle_view()
+                self.assertEqual(set(d.tree.get_children()), {str(i) for i in selected})
+                self.assertEqual(d.selections(), selected)
+                self.assertEqual(d.detail_uids, {"1"})
+                # A re-render and a sort cannot expose the other player's records.
+                d.render()
+                d.sort_by("raid")
+                self.assertEqual(set(d.tree.get_children()), {str(i) for i in selected})
+                self.assertIn("raid", d.tree["columns"])
+                d.tree.selection_set(str(selected[0]))
+                with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
+                    d.unlink()
+                uid, target = d.targets[selected[0]]
+                self.assertIsNone(store.wcl_record("csv", uid, target))
+                uid, target = d.targets[selected[1]]
+                self.assertIsNotNone(store.wcl_record("csv", uid, target))
+                d.toggle_view()
+                self.assertEqual(d.tree.selection(), ("p:1",))
+                # Conflict between same-class linked IDs must require detail review.
+                uid, target = d.targets[selected[0]]
+                store.link_wcl("csv", uid, target, 999)
+                d.render()
+                with (
+                    mock.patch("raid_wcl_ui.messagebox.showinfo") as warning,
+                    mock.patch("raid_wcl_ui.simpledialog.askstring") as ask,
+                ):
+                    d.link()
+                    warning.assert_called_once()
+                    ask.assert_not_called()
+                self.assertTrue(d.detailed_view)
+                self.assertEqual(d.selections(), [])
+                self.assertEqual(set(d.tree.get_children()), {str(i) for i in selected})
+                # Back retains the player focus even with no detail rows selected.
+                d.toggle_view()
+                self.assertEqual(d.tree.selection(), ("p:1",))
+                self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
+                # The details button respects the selected player too.
+                d.tree.selection_set("p:2")
+                d.toggle_view()
+                self.assertEqual(d.detail_uids, {"2"})
+                self.assertEqual(len(d.tree.get_children()), 2)
+                # Check the table and actions at the minimum size after scrolling.
+                d.toggle_view()
+                x, y = d.window.minsize()
+                d.window.geometry(f"{x}x{y}+0+0")
+                root.update()
+                d.body.viewport.yview_moveto(1)
+                root.update()
+                self.assertGreater(d.tree.winfo_height(), 30)
+                for label in (
+                    "Link selected…",
+                    "Refresh selected",
+                    "Refresh all linked",
+                ):
+                    buttons = [
+                        w
+                        for w in d.close_btn.master.winfo_children()
+                        if isinstance(w, ttk.Button) and w.cget("text") == label
+                    ]
+                    self.assertEqual(len(buttons), 1)
+                    b = buttons[0]
+                    self.assertTrue(b.winfo_ismapped())
+                    self.assertLessEqual(
+                        b.winfo_rooty() + b.winfo_height(),
+                        d.window.winfo_rooty() + d.window.winfo_height(),
+                    )
+                d.close()
+                with mock.patch("raid_wcl_ui.load_local_credentials", return_value=("", "", "")):
+                    saved = WCLDialog(
+                        app,
+                        dict(profile_source="csv", planning_rows=[]),
+                        c,
+                        saved_only=True,
+                    )
+                    self.assertEqual(set(saved.tree.get_children()), {"p:1", "p:2", "p:3"})
+                    self.assertEqual(saved.week_targets, [])
+                    root.update_idletasks()
+                    saved.close()
+                    c["warcraft_logs"]["profile_import_enabled"] = False
+                    legacy = WCLDialog(app, dict(profile_source="csv", planning_rows=rows), c)
+                    self.assertEqual(set(legacy.tree.get_children()), {"p:1", "p:2"})
+                    self.assertEqual(legacy.targets, legacy.week_targets)
+                    root.update_idletasks()
+                    legacy.close()
+                self.assertEqual(callback_errors, [])
+        finally:
+            root.destroy()
+
+    def test_lookup_error_report_collects_all_affected_rows(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.targets = [
+            ("1", self.target()),
+            ("2", dict(self.target(raid="20"), signup_name="Other")),
+        ]
+        d.errors = {0: "WCL rejected the ranking query: Invalid spec", 1: "Timeout"}
+        d.store = mock.Mock()
+        d.store.wcl_record.side_effect = [
+            {"character_id": 123, "score": {"character_name": "Real Name"}},
+            {"character_id": 456, "score": None},
+        ]
+        d.source = "csv"
+        report = d.error_report()
+        for expected in (
+            "Alias",
+            "Real Name",
+            "ID 123",
+            "Barrow Deeps",
+            "Invalid spec",
+            "Other",
+            "ID 456",
+            "Hyjal Summit",
+            "Timeout",
+        ):
+            self.assertIn(expected, report)
+
+    def test_oauth_and_zone_query(self):
+        from raid_wcl import API_URL, TOKEN_URL
+
+        client, transport = self.client(self.payload())
+        result = client.fetch(123, self.target())
+        self.assertEqual(result["median"], 72.3)
+        self.assertEqual(result["best"], 94.5)
+        self.assertEqual(result["zone_id"], 3003)
+        self.assertEqual(result["size"], 10)
+        first, second = transport.call_args_list
+        self.assertEqual(first.args[0], TOKEN_URL)
+        self.assertEqual(first.args[2]["Authorization"], "Basic aWQ6c2VjcmV0")
+        self.assertEqual(second.args[0], API_URL)
+        self.assertEqual(second.args[2]["Authorization"], "Bearer test-token")
+        self.assertEqual(
+            json.loads(second.args[1])["variables"],
+            dict(id=123, zone=3003, size=10, spec="Fire", role="DPS"),
+        )
+        self.assertIn("metric: dps", json.loads(second.args[1])["query"])
+        client, transport = self.client(self.payload(cls=9))
+        result = client.fetch(123, self.target("healer", "shaman", "restoration", "20"))
+        self.assertEqual(
+            json.loads(transport.call_args.args[1])["variables"],
+            dict(id=123, zone=3002, size=20, spec="Restoration", role="Healer"),
+        )
+        self.assertIn("metric: hps", json.loads(transport.call_args.args[1])["query"])
+        self.assertEqual(result["metric"], "hps")
+
+    def test_load_signups_without_solver_or_recruits(self):
+        from raid_gui_worker import load_wcl_signups
+        from raid_wcl import signup_targets
+
+        c = config()
+        c["parse_night"] = {"enabled": True}
+        r = row(1, "dps", "mage", "fire", n1_10="yes")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            with path.open("w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(r))
+                w.writeheader()
+                w.writerow(r)
+            req = dict(
+                mode="csv",
+                csv_path=str(path),
+                config=c,
+                recruits=[{"invalid": "ignored"}],
+            )
+            with mock.patch("raid_builder.solve", side_effect=AssertionError("No solver expected")):
+                data = load_wcl_signups(req)
+            self.assertEqual(data["profile_source"], "csv")
+            store = ProfileStore(Path(tmp) / "profiles.json")
+            store.observe(data["planning_rows"], "csv", c["nights"], c["raids"])
+            [(uid, target)] = signup_targets(data["planning_rows"], "csv", c)
+            store.link_wcl("csv", uid, target, 123)
+            self.assertEqual(store.wcl_record("csv", uid, target)["character_id"], 123)
+
+    def test_report_import_uses_shared_api_and_ranked_character_ids(self):
+        from raid_wcl import API_URL, WCLError, report_code
+
+        code = "AbCdEfGh12345678"
+        url = f"https://forever.warcraftlogs.com/reports/{code}#fight=3"
+        self.assertEqual(report_code(url), code)
+        self.assertEqual(report_code(code), code)
+        for bad in (
+            "https://www.warcraftlogs.com/reports/" + code,
+            "https://evil.test/reports/" + code,
+            "https://forever.warcraftlogs.com.evil/reports/" + code,
+            "http://forever.warcraftlogs.com/reports/" + code,
+            "abc",
+        ):
+            with self.assertRaises(ValueError):
+                report_code(bad)
+        chars = [
+            dict(id=123, name="Ozzy Blinks", classID=4),
+            dict(id=456, name="Heals", classID=9),
+            None,
+        ]
+        report = dict(
+            code=code,
+            title="Raid",
+            zone=dict(id=3003, name="Barrow Deeps"),
+            rankedCharacters=chars + [chars[0]],
+        )
+        client, transport = self.client({"data": {"reportData": {"report": report}}})
+        data = client.report_characters(url)
+        self.assertEqual(
+            data["characters"],
+            [
+                dict(id=456, name="Heals", **{"class": "shaman"}),
+                dict(id=123, name="Ozzy Blinks", **{"class": "mage"}),
+            ],
+        )
+        self.assertEqual(transport.call_args.args[0], API_URL)
+        sent = json.loads(transport.call_args.args[1])
+        self.assertEqual(sent["variables"], dict(code=code))
+        self.assertIn("rankedCharacters { id name classID }", sent["query"])
+        client, _ = self.client(
+            {
+                "data": {
+                    "reportData": {"report": dict(report, zone=dict(id=3001, name="Onyxia's Lair"))}
+                }
+            }
+        )
+        self.assertEqual(len(client.report_characters(code)["characters"]), 2)
+        for bad in (
+            None,
+            dict(report, zone={"id": 33}),
+            dict(report, code="unrelated"),
+            dict(report, rankedCharacters=[]),
+            dict(report, rankedCharacters=[dict(id=0, name="X", classID=4)]),
+            dict(report, rankedCharacters=chars + [dict(id=123, name="Wrong", classID=4)]),
+        ):
+            client, _ = self.client({"data": {"reportData": {"report": bad}}})
+            with self.assertRaises(WCLError):
+                client.report_characters(code)
+        client, _ = self.client({"errors": [{"message": "bad report"}]})
+        with self.assertRaises(WCLError):
+            client.report_characters(code)
+
+    def test_actual_wcl_class_ids_report_matches_ozzy_across_raid_types(self):
+        from raid_wcl import CLASS_IDS, suggest_report_matches
+
+        expected = dict(
+            druid=2,
+            hunter=3,
+            mage=4,
+            paladin=6,
+            priest=7,
+            rogue=8,
+            shaman=9,
+            warlock=10,
+            warrior=11,
+        )
+        self.assertEqual(CLASS_IDS, expected)
+        code = "AbCdEfGh12345678"
+        chars = [
+            dict(
+                id=i + 100,
+                name="Ozzy Blinks" if cls == "mage" else cls.title(),
+                classID=ident,
+            )
+            for i, (cls, ident) in enumerate(expected.items())
+        ]
+        payload = {
+            "data": {
+                "reportData": {
+                    "report": dict(
+                        code=code,
+                        title="Hyjal",
+                        zone=dict(id=3002, name="Hyjal Summit"),
+                        rankedCharacters=chars,
+                    )
+                },
+                "gameData": {"classes": [dict(slug=k.title(), id=v) for k, v in expected.items()]},
+            }
+        }
+        client, transport = self.client(payload)
+        result = client.report_characters(code)
+        self.assertEqual({c["class"] for c in result["characters"]}, set(expected))
+        mage = next(c for c in result["characters"] if c["name"] == "Ozzy Blinks")
+        self.assertEqual(mage["class"], "mage")
+        t = dict(self.target(), signup_name="Ozzy")
+        self.assertEqual(
+            suggest_report_matches(
+                [("1", t), ("1", dict(t, raid_type="20"))], result["characters"], {}
+            ),
+            {0: (mage["id"], "Partial name"), 1: (mage["id"], "Partial name")},
+        )
+        self.assertIn(
+            "gameData { classes { id slug } }",
+            json.loads(transport.call_args.args[1])["query"],
+        )
+        self.assertTrue(client._class_metadata_read)
+
+    def test_wcl_metadata_mapping_overrides_fallback_and_verified_class(self):
+        from raid_wcl import CLASS_IDS, WCLClient, WCLError
+
+        mapping = {k: v + 100 for k, v in CLASS_IDS.items()}
+        payload = self.payload(cls=mapping["mage"])
+        payload["data"]["gameData"] = {"classes": [dict(slug=k, id=v) for k, v in mapping.items()]}
+        transport = mock.Mock(
+            side_effect=[
+                {"access_token": "test-token"},
+                payload,
+                self.payload(cls=mapping["mage"]),
+            ]
+        )
+        client = WCLClient("id", "secret", transport)
+        self.assertEqual(client.fetch(123, self.target())["verified_class"], "mage")
+        self.assertEqual(client.fetch(123, self.target(raid="20"))["zone_id"], 3002)
+        self.assertNotIn("gameData", json.loads(transport.call_args.args[1])["query"])
+        bad = self.payload(cls=4)
+        bad["data"]["gameData"] = {"classes": [dict(slug="mage", id=4)]}
+        client, _ = self.client(bad)
+        with self.assertRaisesRegex(WCLError, "class metadata"):
+            client.fetch(123, self.target())
+
+    def test_legacy_wrong_class_scores_are_invalidated_without_erasing_links(self):
+        c = config()
+        t = self.target()
+        t["signup_name"] = "P1"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            store = ProfileStore(path)
+            store.observe(
+                [row(1, "dps", "mage", "fire", n1_10="yes")],
+                "csv",
+                c["nights"],
+                c["raids"],
+            )
+            store.link_wcl("csv", "1", t, 123)
+            client, _ = self.client(self.payload())
+            score = client.fetch(123, t)
+            score.pop("verified_class")
+            store.save_wcl_score("csv", "1", t, 123, score)
+            reopened = ProfileStore(path)
+            record = reopened.wcl_record("csv", "1", t)
+            self.assertEqual(record["character_id"], 123)
+            self.assertIsNone(record["score"])
+            client, _ = self.client(self.payload())
+            reopened.save_wcl_score("csv", "1", t, 123, client.fetch(123, t))
+            self.assertEqual(
+                ProfileStore(path).wcl_record("csv", "1", t)["score"]["verified_class"],
+                "mage",
+            )
+
+    def test_report_suggestions_only_exact_unambiguous_unlinked(self):
+        from raid_wcl import suggest_report_links
+
+        t = self.target()
+        t["signup_name"] = "Ozzy Blinks"
+        h = self.target("healer", "shaman", "restoration")
+        h["signup_name"] = "Heals"
+        targets = [
+            ("1", t),
+            ("1", dict(t, raid_type="20")),
+            ("2", h),
+            ("3", dict(h, signup_name="Alias")),
+            ("4", dict(t, signup_name="same")),
+            ("5", dict(t, signup_name="same")),
+            ("6", dict(t, signup_name="ambiguous")),
+            ("7", dict(t, signup_name="Wrong class")),
+        ]
+        chars = [
+            dict(id=123, name="ozzy blinks", **{"class": "mage"}),
+            dict(id=456, name="Heals", **{"class": "shaman"}),
+            dict(id=700, name="same", **{"class": "mage"}),
+            dict(id=800, name="ambiguous", **{"class": "mage"}),
+            dict(id=801, name="ambiguous", **{"class": "mage"}),
+            dict(id=900, name="Wrong class", **{"class": "warrior"}),
+        ]
+        self.assertEqual(suggest_report_links(targets, chars, {}), {0: 123, 1: 123, 2: 456})
+        cache = {
+            "2": [dict(target=h, character_id=12, score=None)],
+            "9": [dict(target=t, character_id=123, score=None)],
+        }
+        self.assertEqual(suggest_report_links(targets, chars, cache), {})
+
+    def test_report_suggestions_normalize_partial_fuzzy_and_history(self):
+        from raid_wcl import suggest_report_matches
+
+        def target(name, raid="10", cls="mage"):
+            return dict(self.target(raid=raid, cls=cls), signup_name=name)
+
+        targets = [
+            ("1", target("Ozzy")),
+            ("1", target("Ozzy", "20")),
+            ("2", target("Alex | MoVaughn")),
+            ("3", target("Café Raid")),
+            ("4", target("Uni")),
+            ("5", target("Stabbyofdoom")),
+            ("6", target("Guild Label")),
+            ("7", target("Alt Signup")),
+            ("7", target("Alt Signup", "20")),
+            ("8", target("Unrelated")),
+        ]
+        chars = [
+            dict(id=i, name=n, **{"class": "mage"})
+            for i, n in [
+                (101, "Ozzy Blinks"),
+                (102, "MoVaughn"),
+                (103, "CafeRaid"),
+                (104, "Uni Arcane"),
+                (105, "Stabbyofdom"),
+                (106, "Lucidity"),
+                (107, "Completely Different"),
+                (108, "Other"),
+            ]
+        ]
+        profiles = {"6": {"aliases": ["Lucidity"], "label": ""}}
+        cache = {"7": [dict(target=targets[7][1], character_id=107, score=None)]}
+        matches = suggest_report_matches(targets, chars, cache, profiles)
+        self.assertEqual(
+            {i: ident for i, (ident, _) in matches.items()},
+            {0: 101, 1: 101, 2: 102, 3: 103, 4: 104, 5: 105, 6: 106, 8: 107},
+        )
+        self.assertEqual(matches[8][1], "Previously linked")
+        self.assertEqual(matches[6][1], "Profile alias")
+        self.assertNotIn(7, matches)
+
+    def test_report_suggestions_do_not_force_ambiguous_or_reuse_alt(self):
+        from raid_wcl import suggest_report_matches
+
+        def t(name):
+            return dict(self.target(), signup_name=name)
+
+        chars = [
+            dict(id=1, name="Ozzy Blinks", **{"class": "mage"}),
+            dict(id=2, name="Ozzy Frost", **{"class": "mage"}),
+        ]
+        self.assertEqual(suggest_report_matches([("1", t("Ozzy"))], chars, {}), {})
+        self.assertEqual(
+            suggest_report_matches([("1", t("Ozzy")), ("2", t("Ozzy"))], chars[:1], {}),
+            {},
+        )
+        # Exact evidence wins over a weaker partial match; a same-class alt
+        # with another signed name cannot get the same character by default.
+        matches = suggest_report_matches([("1", t("Ozzy Blinks")), ("1", t("Ozzy"))], chars[:1], {})
+        self.assertEqual(matches, {0: (1, "Exact name")})
+        cache = {"2": [dict(target=t("Ozzy Blinks"), character_id=1, score=None)]}
+        self.assertEqual(suggest_report_matches([("1", t("Ozzy Blinks"))], chars[:1], cache), {})
+
+    def test_class_only_suggestion_is_opt_in_and_unique(self):
+        from raid_wcl import suggest_class_only_matches, suggest_report_matches
+
+        t = self.target()
+        t["signup_name"] = "DiscordAlias"
+        chars = [dict(id=123, name="Different Name", **{"class": "mage"})]
+        targets = [("1", t), ("1", dict(t, raid_type="20"))]
+        self.assertEqual(suggest_report_matches(targets, chars, {}), {})
+        self.assertEqual(
+            suggest_class_only_matches(targets, chars, {}, {}),
+            {0: (123, "Class only — verify"), 1: (123, "Class only — verify")},
+        )
+        self.assertEqual(suggest_class_only_matches(targets + [("2", t)], chars, {}, {}), {})
+        self.assertEqual(
+            suggest_class_only_matches(
+                targets, chars, {"2": [dict(target=t, character_id=123)]}, {}
+            ),
+            {},
+        )
+
+    def test_report_batch_atomic_save_preserves_scores_and_rejects_duplicate_owner(
+        self,
+    ):
+        c = config()
+        t = self.target()
+        t["signup_name"] = "P1"
+        t2 = dict(t, raid_type="20")
+        h = dict(t, signup_name="P2")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            store = ProfileStore(path)
+            store.observe(
+                [
+                    row(1, "dps", "mage", "fire", n1_10="yes", n2_20="yes"),
+                    row(2, "dps", "mage", "fire", n1_10="yes"),
+                ],
+                "csv",
+                c["nights"],
+                c["raids"],
+            )
+            store.link_wcl("csv", "1", t, 123)
+            client, _ = self.client(self.payload())
+            store.save_wcl_score("csv", "1", t, 123, client.fetch(123, t))
+            old = store.wcl_record("csv", "1", t)
+            self.assertEqual(
+                store.link_wcl_batch("csv", [("1", t, 123), ("1", t2, 123), ("2", h, 456)]),
+                2,
+            )
+            self.assertEqual(store.wcl_record("csv", "1", t), old)
+            before = path.read_bytes()
+            with self.assertRaises(ValueError):
+                store.link_wcl_batch("csv", [("1", t2, 999), ("2", h, 123)])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(store.wcl_record("csv", "1", t2)["character_id"], 123)
+            with mock.patch.object(store, "save", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    store.link_wcl_batch("csv", [("1", t, 222)])
+            self.assertEqual(store.wcl_record("csv", "1", t), old)
+            self.assertEqual(store.link_wcl_batch("csv", [("1", t, 222)]), 1)
+            self.assertIsNone(store.wcl_record("csv", "1", t)["score"])
+            self.assertEqual(ProfileStore(path).wcl_record("csv", "2", h)["character_id"], 456)
+
+    def test_saved_profiles_candidates_without_weekly_signups(self):
+        import raid_parse
+        from raid_wcl import profile_targets, suggest_report_matches
+
+        c = config()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProfileStore(Path(tmp) / "profiles.json")
+            historical = dict(row(1, "dps", "mage", "fire", n1_10="yes"), profile_id_stable="yes")
+            store.observe([historical], "raid-helper", c["nights"], c["raids"])
+            targets = profile_targets(store.data["raid-helper"], c)
+            self.assertEqual({t["raid_type"] for _, t in targets}, {"10", "20"})
+            self.assertEqual({uid for uid, _ in targets}, {"1"})
+            matches = suggest_report_matches(
+                targets, [dict(id=123, name="P1", **{"class": "mage"})], {}
+            )
+            self.assertEqual({i: ident for i, (ident, _) in matches.items()}, {0: 123, 1: 123})
+            store.link_wcl_batch(
+                "raid-helper",
+                [(*targets[i], ident) for i, (ident, _) in matches.items()],
+            )
+            self.assertEqual(
+                raid_parse.restrict_records([], "raid-helper", c, store.wcl_cache("raid-helper")),
+                {},
+            )
+            future = dict(row(1, "dps", "mage", "fire", n2_20="yes"), profile_id_stable="yes")
+            records = raid_parse.restrict_records(
+                [future], "raid-helper", c, store.wcl_cache("raid-helper")
+            )
+            self.assertEqual([r["target"]["raid_type"] for r in records["1"]], ["20"])
+
+    def test_pending_report_persists_and_matches_later(self):
+        from raid_wcl import signup_targets, suggest_report_matches
+
+        c = config()
+        char = dict(id=456, name="P2", **{"class": "mage"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            store = ProfileStore(path)
+            self.assertEqual(store.link_wcl_batch("raid-helper", [], report_characters=[char]), 0)
+            store = ProfileStore(path)
+            self.assertEqual(store.data["raid-helper"], {})
+            self.assertEqual(store.pending_wcl_characters("raid-helper"), [char])
+            # Report import does not create a profile or infer availability.
+            rows = [dict(row(2, "dps", "mage", "fire", n1_20="yes"), profile_id_stable="yes")]
+            store.observe(rows, "raid-helper", c["nights"], c["raids"])
+            targets = signup_targets(rows, "raid-helper", c)
+            matches = suggest_report_matches(
+                targets, store.pending_wcl_characters("raid-helper"), {}
+            )
+            self.assertEqual(matches[0][0], 456)
+            store.link_wcl_batch("raid-helper", [(*targets[0], 456)], report_characters=[char])
+            self.assertEqual(ProfileStore(path).pending_wcl_characters("raid-helper"), [])
+            self.assertEqual(
+                ProfileStore(path).wcl_record("raid-helper", *targets[0])["character_id"],
+                456,
+            )
+
+    def test_pending_and_links_save_atomically_and_rollback(self):
+        c = config()
+        t = dict(self.target(), signup_name="P1")
+        char = dict(id=456, name="Unmatched", **{"class": "mage"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            store = ProfileStore(path)
+            store.observe(
+                [
+                    dict(
+                        row(1, "dps", "mage", "fire", n1_10="yes"),
+                        profile_id_stable="yes",
+                    )
+                ],
+                "raid-helper",
+                c["nights"],
+                c["raids"],
+            )
+            before = path.read_bytes()
+            with mock.patch.object(store, "save", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    store.link_wcl_batch("raid-helper", [("1", t, 123)], report_characters=[char])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIsNone(store.wcl_record("raid-helper", "1", t))
+            self.assertEqual(store.pending_wcl_characters("raid-helper"), [])
+            store.link_wcl_batch("raid-helper", [("1", t, 123)], report_characters=[char])
+            store.link_wcl_batch("raid-helper", [("1", dict(t, raid_type="20"), 123)])
+            self.assertEqual(ProfileStore(path).pending_wcl_characters("raid-helper"), [char])
+
+    def test_open_wcl_without_signups_uses_profile_mode(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.wcl_week_signups = None
+        app.wcl_signup_request.return_value = dict(
+            operation="load_wcl_signups",
+            mode="events",
+            events=[],
+            csv_path="",
+            config=config(),
+        )
+        with mock.patch("raid_wcl_ui.WCLDialog") as dialog:
+            RaidApp.open_wcl(app)
+            dialog.assert_called_once_with(
+                app,
+                dict(profile_source="raid-helper", planning_rows=[]),
+                app.wcl_signup_request.return_value["config"],
+                saved_only=True,
+            )
+        app.launch_worker.assert_not_called()
+        self.assertIsNone(app.wcl_week_signups)
+
+    def test_import_empty_targets_allowed_and_legacy_gate_preserved(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.running = False
+        d.targets = []
+        d.window = mock.Mock()
+        d.profile_import_enabled = False
+        with (
+            mock.patch("raid_wcl_ui.messagebox.showinfo") as blocked,
+            mock.patch("raid_wcl_ui.simpledialog.askstring", return_value=None) as ask,
+        ):
+            d.import_report()
+            blocked.assert_called_once()
+            ask.assert_not_called()
+            d.profile_import_enabled = True
+            d.import_report()
+            ask.assert_called_once()
+
+    def test_review_can_save_unmatched_report_without_profiles(self):
+        from raid_wcl_ui import ReportImportDialog
+
+        d = ReportImportDialog.__new__(ReportImportDialog)
+        d.profile_import_enabled = True
+        d.targets = []
+        d.proposals = {}
+        d.existing = {}
+        d.cache = {}
+        d.characters = {123: dict(id=123, name="Unknown", **{"class": "mage"})}
+        d.parent = mock.Mock()
+        d.parent.store.link_wcl_batch.return_value = 0
+        d.parent.store.pending_wcl_characters.return_value = list(d.characters.values())
+        d.window = mock.Mock()
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=False):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_not_called()
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_called_once_with(
+            d.parent.source, [], report_characters=list(d.characters.values())
+        )
+
+    def test_report_dialog_fetches_and_opens_review_without_saving(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.running = False
+        d.buttons = []
+        d.close_btn = mock.Mock()
+        d.progress = mock.Mock()
+        d.body = mock.Mock()
+        d.status = mock.Mock()
+        d.window = mock.Mock()
+        d.store = mock.Mock()
+        d.client_id = mock.Mock()
+        d.secret = mock.Mock()
+        d.targets = [("1", self.target())]
+        report = dict(characters=[dict(id=123, name="Alias", **{"class": "mage"})])
+        with (
+            mock.patch("raid_wcl_ui.simpledialog.askstring", return_value="AbCdEfGh12345678"),
+            mock.patch("raid_wcl_ui.WCLClient") as client,
+            mock.patch("raid_wcl_ui.threading.Thread") as thread,
+            mock.patch("raid_wcl_ui.ReportImportDialog") as review,
+        ):
+            client.return_value.report_characters.return_value = report
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.import_report()
+            d.poll_report()
+            review.assert_called_once_with(d, report)
+            client.return_value.report_characters.assert_called_once_with("AbCdEfGh12345678")
+        self.assertFalse(d.running)
+        d.store.link_wcl_batch.assert_not_called()
+
+    def grouped_review(self):
+        from raid_wcl import report_target_groups, suggest_report_matches
+        from raid_wcl_ui import ReportImportDialog
+
+        d = ReportImportDialog.__new__(ReportImportDialog)
+        d.targets = [
+            ("1", self.target()),
+            ("1", self.target(raid="20", spec="frost")),
+            ("1", self.target(cls="priest", spec="shadow")),
+            ("1", dict(self.target(), signup_name="Other Mage")),
+            ("2", self.target()),
+        ]
+        d.groups = {indices[0]: indices for indices in report_target_groups(d.targets).values()}
+        d.characters = {
+            123: dict(id=123, name="Alias", **{"class": "mage"}),
+            456: dict(id=456, name="Alias Priest", **{"class": "priest"}),
+            789: dict(id=789, name="Other Mage", **{"class": "mage"}),
+        }
+        d.cache = {}
+        d.existing = dict.fromkeys(range(len(d.targets)))
+        d.profiles = {}
+        matches = suggest_report_matches(d.targets, list(d.characters.values()), d.cache)
+        d.proposals = {i: ident for i, (ident, _) in matches.items()}
+        d.reasons = {i: reason for i, (_, reason) in matches.items()}
+        d.tree = mock.Mock()
+        d.tree.selection.return_value = ()
+        d.tree.get_children.return_value = ()
+        d.choice = mock.Mock()
+        d.assign_button = mock.Mock()
+        d.apply_button = mock.Mock()
+        d.status = mock.Mock()
+        d.window = mock.Mock()
+        d.parent = mock.Mock()
+        d.parent.errors = {}
+        return d
+
+    def test_review_groups_same_character_across_raids_not_alts(self):
+        d = self.grouped_review()
+        self.assertEqual(d.groups, {0: [0, 1], 2: [2], 3: [3], 4: [4]})
+        d.proposals.update({0: 123, 1: 123})
+        d.reasons.update({0: "Manual match", 1: "Manual match"})
+        d.render()
+        rows = [call.kwargs for call in d.tree.insert.call_args_list]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["values"][2], "Mage / Fire, Frost")
+        self.assertEqual(rows[0]["values"][3], "Barrow Deeps, Hyjal Summit")
+        self.assertEqual(rows[0]["values"][5], "Alias (123)")
+        self.assertEqual(rows[1]["values"][2], "Priest / Shadow")
+
+    def test_review_assign_and_clear_applies_to_group(self):
+        d = self.grouped_review()
+        d.proposals.clear()
+        d.reasons.clear()
+        d.tree.selection.return_value = ("0",)
+        self.assertEqual(d.indices(), [0, 1])
+        d.selection_changed()
+        d.choice.current.return_value = d.options.index(123)
+        d.assign()
+        self.assertEqual(d.proposals, {0: 123, 1: 123})
+        d.parent.store.link_wcl_batch.return_value = 2
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_called_once_with(
+            d.parent.source, [("1", d.targets[0][1], 123), ("1", d.targets[1][1], 123)]
+        )
+        d.clear()
+        self.assertEqual(d.proposals, {})
+        # Selecting different characters must not accidentally link both to one ID.
+        d.tree.selection.return_value = ("0", "3")
+        d.selection_changed()
+        self.assertEqual(d.options, [])
+        d.assign()
+        self.assertEqual(d.proposals, {})
+
+    def test_review_shows_saved_conflict_and_replaces_only_changed_link(self):
+        d = self.grouped_review()
+        d.proposals.clear()
+        d.reasons.clear()
+        d.existing.update({0: {"character_id": 123}, 1: {"character_id": 789}})
+        d.render()
+        row = d.tree.insert.call_args_list[0].kwargs
+        self.assertEqual(row["values"][4], "123, 789")
+        self.assertIn("Conflicting saved IDs", row["values"][-1])
+        self.assertEqual(row["tags"], ("conflict",))
+        self.assertIn("1 saved-link conflicts", d.status.set.call_args.args[0])
+        d.tree.selection.return_value = ("0",)
+        d.selection_changed()
+        d.choice.current.return_value = d.options.index(123)
+        d.assign()
+        self.assertEqual(d.proposals, {0: 123, 1: 123})
+        self.assertIn(
+            "Resolve conflicting IDs on save",
+            d.tree.insert.call_args_list[4].kwargs["values"][-1],
+        )
+        d.parent.store.link_wcl_batch.return_value = 1
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_called_once_with(
+            d.parent.source, [("1", d.targets[1][1], 123)]
+        )
+
+    def test_review_requires_confirmation_and_saves_only_proposed_changes(self):
+        from raid_wcl_ui import ReportImportDialog
+
+        d = ReportImportDialog.__new__(ReportImportDialog)
+        d.window = mock.Mock()
+        d.parent = mock.Mock()
+        d.parent.errors = {0: "old", 1: "keep"}
+        d.targets = [("1", self.target()), ("2", self.target()), ("3", self.target())]
+        d.proposals = {0: 123, 1: 456}
+        d.existing = {0: None, 1: {"character_id": 456}, 2: {"character_id": 789}}
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=False):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_not_called()
+        d.window.destroy.assert_not_called()
+        d.parent.store.link_wcl_batch.return_value = 1
+        with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
+            d.apply()
+        d.parent.store.link_wcl_batch.assert_called_once_with(
+            d.parent.source, [("1", self.target(), 123)]
+        )
+        self.assertEqual(d.parent.errors, {1: "keep"})
+        d.window.destroy.assert_called_once()
+
+    def test_forever_uses_documented_shared_api_and_distinguishes_404(self):
+        from urllib.error import HTTPError
+
+        from raid_wcl import API_URL, TOKEN_URL, WCLError, request_json
+
+        self.assertEqual(API_URL, "https://www.warcraftlogs.com/api/v2/client")
+        self.assertEqual(TOKEN_URL, "https://www.warcraftlogs.com/oauth/token")
+        for url, stage in (
+            (API_URL, "public GraphQL request"),
+            (TOKEN_URL, "OAuth token request"),
+        ):
+            with (
+                self.subTest(stage=stage),
+                mock.patch("raid_wcl.build_opener") as opener,
+            ):
+                opener.return_value.open.side_effect = HTTPError(url, 404, "Not Found", {}, None)
+                with self.assertRaises(WCLError) as err:
+                    request_json(url, b"{}", {})
+                self.assertTrue(err.exception.stop)
+                self.assertIn(stage, str(err.exception))
+                self.assertIn(url, str(err.exception))
+
+    def test_request_timeout(self):
+        from raid_wcl import REQUEST_TIMEOUT_SECONDS, WCLError, request_json
+
+        with mock.patch("raid_wcl.build_opener") as opener:
+            opener.return_value.open.side_effect = TimeoutError()
+            with self.assertRaisesRegex(WCLError, "timed out"):
+                request_json("https://www.warcraftlogs.com/api/v2/client", b"{}", {})
+            self.assertEqual(
+                opener.return_value.open.call_args.kwargs["timeout"],
+                REQUEST_TIMEOUT_SECONDS,
+            )
+
+    def test_lookup_watchdog_stop_and_late_response_isolation(self):
+        from raid_wcl_ui import LOOKUP_WATCHDOG_SECONDS, WCLDialog
+
+        dialog = WCLDialog.__new__(WCLDialog)
+        dialog.buttons = [mock.Mock()]
+        dialog.close_btn = mock.Mock()
+        dialog.progress = mock.Mock()
+        dialog.status = mock.Mock()
+        dialog.body = mock.Mock()
+        old_queue, old_stop = dialog.begin_lookup("Authenticating", 1)
+        dialog.close()
+        self.assertTrue(dialog.abort_if_stalled())
+        self.assertFalse(dialog.running)
+        self.assertTrue(old_stop.is_set())
+        dialog.status.set.assert_called_with("Stopped. 0 saved; other scores unchanged.")
+        new_queue, new_stop = dialog.begin_lookup("Fetching", 2)
+        old_queue.put(("score", "late result"))
+        self.assertTrue(new_queue.empty())
+        self.assertFalse(new_stop.is_set())
+        dialog.stage_started -= LOOKUP_WATCHDOG_SECONDS + 1
+        self.assertTrue(dialog.abort_if_stalled())
+        self.assertFalse(dialog.running)
+        self.assertTrue(new_stop.is_set())
+        self.assertIn("Timed out during Fetching", dialog.status.set.call_args.args[0])
+
+    def test_named_link_dialog_reports_actual_region_and_finishes(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.running = False
+        d.buttons = []
+        d.close_btn = mock.Mock()
+        d.progress = mock.Mock()
+        d.body = mock.Mock()
+        d.status = mock.Mock()
+        d.window = mock.Mock()
+        d.client_id = mock.Mock()
+        d.secret = mock.Mock()
+        d.targets = [("1", self.target())]
+        d.store = mock.Mock()
+        d.store.wcl_cache.return_value = {"1": [{"character_id": 123, "score": None}]}
+        d.source = "csv"
+        d.selections = mock.Mock(return_value=[0])
+        d.confirm_link = mock.Mock()
+        resolved = dict(id=123, name="Ozzy Blinks", region="US", server="normal")
+        with (
+            mock.patch(
+                "raid_wcl_ui.simpledialog.askstring",
+                return_value="https://forever.warcraftlogs.com/character/us/normal/ozzy%20blinks",
+            ),
+            mock.patch("raid_wcl_ui.WCLClient") as client,
+            mock.patch("raid_wcl_ui.threading.Thread") as thread,
+        ):
+            client.return_value.resolve.return_value = resolved
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.link()
+        d.poll_link([0])
+        self.assertFalse(d.running)
+        d.confirm_link.assert_called_once_with([0], 123, "Ozzy Blinks (US / normal, ID 123)")
+
+    def test_open_wcl_does_not_require_schedule(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.result = None
+        app.last_successful_request = None
+        app.wcl_week_signups = None
+        req = dict(
+            operation="load_wcl_signups",
+            mode="events",
+            events=["123"],
+            csv_path="",
+            config=config(),
+        )
+        app.wcl_signup_request.return_value = req
+        RaidApp.open_wcl(app)
+        app.launch_worker.assert_called_once_with(req)
+
+    def test_wcl_week_signups_reused_without_worker_or_profile_update(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.wcl_week_signups = None
+        req = dict(
+            operation="load_wcl_signups",
+            mode="events",
+            events=["123"],
+            csv_path="",
+            config=config(),
+        )
+        data = dict(
+            planning_rows=[row(1, "dps", "mage", "fire", n1_10="yes")],
+            profile_source="raid_helper",
+            summary=[],
+            warnings=[],
+        )
+        app.wcl_signup_request.return_value = req
+        with (
+            mock.patch("raid_wcl_ui.WCLDialog") as dialog,
+            mock.patch("raid_gui.messagebox.showinfo") as info,
+        ):
+            RaidApp.open_wcl(app)
+            RaidApp.show_wcl_signups(app, data, req)
+            RaidApp.open_wcl(app)
+            app.wcl_signup_request.return_value = dict(req, events=["456"])
+            RaidApp.open_wcl(app)
+            app.launch_worker.assert_called_once_with(req)
+            app.profile_store.observe.assert_called_once()
+            self.assertEqual(dialog.call_count, 3)
+            dialog.assert_called_with(app, data, req["config"])
+            info.assert_called_once()
+            self.assertIn("Reset raid week", info.call_args.args[1])
+            self.assertEqual(app.wcl_week_signups, (data, req))
+
+    def test_wcl_failed_or_discarded_load_can_retry(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.wcl_week_signups = None
+        req = dict(
+            operation="load_wcl_signups",
+            mode="events",
+            events=["123"],
+            csv_path="",
+            config=config(),
+        )
+        data = dict(planning_rows=[], profile_source="raid_helper")
+        app.wcl_signup_request.return_value = dict(req, events=["456"])
+        RaidApp.show_wcl_signups(app, data, req)
+        self.assertIsNone(app.wcl_week_signups)
+        app.wcl_signup_request.return_value = req
+        app.profile_store.observe.side_effect = OSError("write failed")
+        with (
+            mock.patch("raid_gui.messagebox.showerror"),
+            mock.patch("raid_wcl_ui.WCLDialog") as dialog,
+        ):
+            RaidApp.show_wcl_signups(app, data, req)
+            self.assertIsNone(app.wcl_week_signups)
+            dialog.assert_not_called()
+        RaidApp.open_wcl(app)
+        app.launch_worker.assert_called_once_with(req)
+
+    def test_no_logs_zero_and_bad_response_distinct(self):
+        from raid_wcl import WCLError
+
+        client, _ = self.client(
+            self.payload(
+                rankings={
+                    "rankings": [{"totalKills": 0}],
+                    "bestPerformanceAverage": 0,
+                    "medianPerformanceAverage": 0,
+                }
+            )
+        )
+        score = client.fetch(123, self.target())
+        self.assertEqual(score["status"], "no_logs")
+        self.assertIsNone(score["median"])
+        client, _ = self.client(
+            self.payload(
+                rankings={
+                    "rankings": [{"totalKills": 1}],
+                    "bestPerformanceAverage": 0,
+                    "medianPerformanceAverage": 0,
+                }
+            )
+        )
+        self.assertEqual(client.fetch(123, self.target())["median"], 0)
+        for payload in (
+            self.payload(cls=7),
+            self.payload(rankings={"rankings": [{"totalKills": 1}]}),
+            self.payload(
+                rankings={
+                    "rankings": [{"totalKills": 1}],
+                    "bestPerformanceAverage": 105,
+                    "medianPerformanceAverage": 50,
+                }
+            ),
+            {"errors": [{"message": "invalid"}]},
+        ):
+            client, _ = self.client(payload)
+            with self.assertRaises(WCLError):
+                client.fetch(123, self.target())
+
+    def test_profile_cache_and_relink(self):
+        c = config()
+        t = self.target()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            store = ProfileStore(path)
+            r = row(1, "dps", "mage", "fire", n1_10="yes")
+            r["character"] = "Alias"
+            store.observe([r], "csv", c["nights"], c["raids"])
+            self.assertIsNone(store.wcl_record("csv", "1", t))
+            store.link_wcl("csv", "1", t, 123)
+            client, _ = self.client(self.payload())
+            score = client.fetch(123, t)
+            store.save_wcl_score("csv", "1", t, 123, score)
+            store = ProfileStore(path)
+            self.assertEqual(store.wcl_record("csv", "1", t)["score"]["median"], 72.3)
+            self.assertIsNone(store.wcl_record("csv", "1", self.target(raid="20")))
+            self.assertIsNone(store.wcl_record("csv", "1", self.target(spec="frost")))
+            store.update(
+                "csv",
+                "1",
+                label="Player",
+                rank="",
+                notes="",
+                confirmed={},
+                low_priority=True,
+            )
+            self.assertEqual(store.wcl_record("csv", "1", t)["score"]["median"], 72.3)
+            store.link_wcl("csv", "1", t, 456)
+            self.assertIsNone(store.wcl_record("csv", "1", t)["score"])
+            with self.assertRaises(ValueError):
+                store.save_wcl_score("csv", "1", t, 123, score)
+            store.unlink_wcl("csv", "1", t)
+            self.assertIsNone(ProfileStore(path).wcl_record("csv", "1", t))
+            self.assertNotIn("test-token", path.read_text())
+
+
+class ParseNight(unittest.TestCase):
+    def setUp(self):
+        self.c = config()
+        self.c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
+        self.c["solver"]["early_stop"]["enabled"] = False
+        self.c["parse_night"] = dict(
+            enabled=True, night="n1", raid_type="10", metric="median", weight=10
+        )
+        self.roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        self.rows = [row(i, r, cl, sp, n1_10="yes") for i, (r, cl, sp) in enumerate(self.roles * 2)]
+        self.cache = {
+            str(i): [self.record(r, 90 if i < 10 else 30)] for i, r in enumerate(self.rows)
+        }
+
+    def record(self, r, score, raid="10"):
+        from raid_wcl import ZONES, metric_for, spec_for
+
+        t = dict(
+            signup_name=r["character"],
+            **{"class": r["class"]},
+            spec=r["spec"],
+            role=r["role"],
+            raid_type=raid,
+        )
+        return dict(
+            target=t,
+            character_id=100 + int(r["player"]),
+            score=dict(
+                status="ok",
+                character_name=r["character"],
+                median=score,
+                best=min(100, score + 5),
+                metric=metric_for(t),
+                query_spec=spec_for(t),
+                zone_id=ZONES[raid][0],
+                size=ZONES[raid][1],
+                updated_at="2026-12-21T12:00:00+00:00",
+            ),
+        )
+
+    def players(self, cache=None):
+        import raid_parse as parse
+
+        records = parse.restrict_records(
+            self.rows, "csv", self.c, self.cache if cache is None else cache
+        )
+        return rb.players_from_rows(
+            self.rows, self.c["nights"], self.c["raids"], parse_records=records
+        )
+
+    def test_concentrates_only_target_preserves_two_raids_and_editor_score(self):
+        c = self.c
+        players = self.players()
+        result = rb.solve(players, c, [], [])
+        self.assertEqual(set(result["active_raids"]), {("n1", "10"), ("n1", "10__run2")})
+        self.assertEqual(
+            {p.name for p, r in result["slots"]["n1", "10"]},
+            {str(i) for i in range(10)},
+        )
+        self.assertEqual(result["parse_summary"]["points"], 9000)
+        self.assertEqual(result["parse_summary"]["average"], 90)
+        self.assertEqual(len(result["slots"]["n1", "10__run2"]), 10)
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        self.assertEqual(sum("parse_summary" in r for r in output["rosters"]), 1)
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=self.rows,
+                planning_buffs={"buffs": [], "group_buffs": []},
+                planning_parse_records=self.cache,
+            ),
+            dict(config=c),
+        )
+        self.assertEqual(editor.current["points"]["parse_night"], 9000)
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+        a = next(k for k, v in editor.layout.items() if any(p == "4" for p, r in v))
+        b = next(k for k, v in editor.layout.items() if any(p == "14" for p, r in v))
+        editor.move("4", a, b, swap_pid="14")
+        self.assertEqual(editor.current["points"]["parse_night"], 8400)
+        self.assertEqual(
+            next(
+                r["parse_summary"]["points"]
+                for r in editor.result()["rosters"]
+                if "parse_summary" in r
+            ),
+            8400,
+        )
+
+    def test_exact_match_and_unknown_vs_zero(self):
+        import raid_parse as parse
+
+        r = self.rows[0]
+        cache = {"0": [self.record(r, 0), self.record(r, 99, "20")]}
+        p = self.players(cache)[0]
+        mode = parse.settings(self.c)
+        self.assertEqual(parse.actual_percentile(p, "tank", "10", "median"), 0)
+        self.assertEqual(parse.points(p, "tank", mode), 0)
+        self.assertEqual(parse.points(p, "dps", mode), 500)
+        self.assertEqual(parse.points(self.players({})[0], "tank", mode), 500)
+        self.assertEqual(len(p.parse_records), 1)
+        self.assertEqual(parse.restrict_records(self.rows, "demo", self.c, self.cache), {})
+        self.assertEqual(parse.restrict_records(self.rows, "raid-helper", self.c, self.cache), {})
+        self.assertEqual(parse.points(p, "tank", dict(mode, metric="best")), 50)
+
+    def test_off_is_unchanged_and_missing_scores_rejected(self):
+        with self.assertRaisesRegex(ValueError, "No matching saved parses"):
+            rb.solve(self.players({}), self.c, [], [])
+        self.c["parse_night"]["enabled"] = False
+        a = rb.solve_once(self.players(), self.c, [], [], use_groups=False)
+        b = rb.solve_once(self.players({}), self.c, [], [], use_groups=False)
+        self.assertEqual(a["solver_stats"]["score"], b["solver_stats"]["score"])
+        self.assertNotIn("parse_summary", a)
+
+    def test_worker_uses_saved_snapshot_without_lookup(self):
+        self.rows = self.rows[:10]
+        self.cache = {k: v for k, v in self.cache.items() if int(k) < 10}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "week.csv"
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(self.rows[0]))
+                writer.writeheader()
+                writer.writerows(self.rows)
+            request = dict(config=self.c, mode="csv", csv_path=str(path), wcl_cache=self.cache)
+            with mock.patch(
+                "raid_wcl.WCLClient.fetch",
+                side_effect=AssertionError("Unexpected network lookup"),
+            ):
+                output = run(request)
+            self.assertEqual(output["metrics"]["raids"], 1)
+            self.assertEqual(output["planning_parse_records"], self.cache)
+            target = next(r for r in output["rosters"] if r.get("parse_summary"))
+            self.assertEqual(target["parse_summary"]["known"], 10)
+            self.assertEqual(target["parse_summary"]["average"], 90)
+            self.assertIn("PARSE NIGHT", output["report"])
+            editor = RosterEditor(output, request)
+            self.assertEqual(editor.current["score"], output["stats"][-1]["score"])
+
+    def test_known_but_nonviable_target(self):
+        self.rows = [row(i, "dps", "mage", "fire", n1_10="yes") for i in range(10)]
+        self.cache = {str(i): [self.record(r, 99)] for i, r in enumerate(self.rows)}
+        with self.assertRaisesRegex(ValueError, "No viable Parse Night schedule"):
+            rb.solve(self.players(), self.c, [], [])
+
+    def test_invalid_target_and_unavailable_target(self):
+        import raid_parse as parse
+
+        self.c["parse_night"]["weight"] = 0
+        with self.assertRaises(ValueError):
+            parse.settings(self.c)
+        self.c["parse_night"].update(weight=10, night="n2")
+        with self.assertRaisesRegex(ValueError, "No matching saved parses"):
+            rb.solve(self.players(), self.c, [], [])
+
+
+class LowRosterPriority(unittest.TestCase):
+    def setUp(self):
+        self.c = config()
+        self.c["solver"].update(time_limit_seconds=5, num_workers=1, absolute_gap_points=0)
+        self.c["solver"]["early_stop"]["enabled"] = False
+        self.roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+
+    def rows(self, extra=False, **marks):
+        roles = self.roles + ([("dps", "mage", "fire")] if extra else [])
+        return [row(i, r, cl, sp, **marks) for i, (r, cl, sp) in enumerate(roles)]
+
+    def players(self, rows, flagged=()):
+        return rb.players_from_rows(
+            rows, self.c["nights"], self.c["raids"], low_priority_ids=flagged
+        )
+
+    def test_profile_persistence_legacy_default_and_identity_scope(self):
+        from player_profiles import restrict_low_priority
+
+        c = self.c
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "profiles": {"raid-helper": {"4": {"notes": "private"}}},
+                    }
+                )
+            )
+            store = ProfileStore(path)
+            self.assertFalse(store.data["raid-helper"]["4"]["low_priority"])
+            fields = dict(label="", rank="", notes="Private reason", confirmed={})
+            store.update("raid-helper", "4", **fields, low_priority=True)
+            store = ProfileStore(path)
+            self.assertEqual(store.low_priority_ids("raid-helper"), ["4"])
+            self.assertEqual(store.low_priority_ids("csv"), [])
+            later = row(4, "dps", "warlock", "destruction", n2_20="yes", profile_id_stable="yes")
+            later["character"] = "Alt"
+            store.observe([later], "raid-helper", c["nights"], c["raids"])
+            self.assertEqual(ProfileStore(path).low_priority_ids("raid-helper"), ["4"])
+            self.assertEqual(restrict_low_priority([later], "raid-helper", ["4", "missing"]), ["4"])
+            self.assertEqual(
+                restrict_low_priority([dict(later, profile_id_stable="no")], "raid-helper", ["4"]),
+                [],
+            )
+            self.assertEqual(
+                restrict_low_priority([dict(later, hypothetical="yes")], "raid-helper", ["4"]),
+                [],
+            )
+            store.update("raid-helper", "4", **fields)  # old caller must not clear flag
+            self.assertEqual(store.low_priority_ids("raid-helper"), ["4"])
+            with self.assertRaises(ValueError):
+                store.update("raid-helper", "4", **fields, low_priority="false")
+            store.update("raid-helper", "4", **fields, low_priority=False)
+            self.assertEqual(ProfileStore(path).low_priority_ids("raid-helper"), [])
+
+    def test_flagged_spare_benched_but_essential_tank_still_rostered(self):
+        players = self.players(self.rows(extra=True, n1_10="yes"), ["0", "4"])
+        result = rb.solve(players, self.c, [], [])
+        roster = result["slots"]["n1", "10"]
+        self.assertEqual(len(roster), 10)
+        ids = {p.name for p, _ in roster}
+        self.assertIn("0", ids)
+        self.assertNotIn("4", ids)
+        self.assertEqual(next(r for p, r in roster if p.name == "0"), "tank")
+
+    def test_all_attendance_bonuses_removed_for_low_priority(self):
+        c = self.c
+        # Two distinct raid types of the same capacity for a deterministic
+        # small test; the real deployment keeps its 10/20-man settings.
+        c["raids"]["20"] = dict(c["raids"]["10"], name="Test second raid type")
+        rows = self.rows(n1_10="yes", n2_20="yes")
+        w = c["weights"]
+        w["everyone_placed"] = 1234
+        credits = {"4": {"10": 2, "20": 1, "both": 3}}
+
+        def players(flagged=()):
+            return rb.players_from_rows(
+                rows, c["nights"], c["raids"], low_priority_ids=flagged, rotation_credits=credits
+            )
+
+        base = rb.solve(players(), c, [], [])
+        result = rb.solve(players(["4"]), c, [], [])
+        removed = (
+            1234
+            + w["both_raids"]
+            + 2 * w["bench_rotation_10"]
+            + w["bench_rotation_20"]
+            + 3 * w["bench_rotation_both"]
+        )
+        self.assertEqual(result["solver_stats"]["score"], base["solver_stats"]["score"] - removed)
+        self.assertEqual(sum(len(m) for m in result["slots"].values()), 20)
+        output = serialize_result(rb, players(["4"]), result, c, [], [], [], "", {})
+        flagged = next(p for p in output["players"] if p["player_id"] == "4")
+        self.assertTrue(flagged["both"])
+        self.assertEqual(flagged["rotation_credits"], credits["4"])
+        self.assertEqual(sum(flagged["rotation_points"].values()), 0)
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=rows,
+                planning_buffs={"buffs": [], "group_buffs": []},
+                planning_low_priority_ids=["4"],
+                planning_rotation_credits=credits,
+            ),
+            dict(config=c, low_priority_ids=[]),
+        )
+        self.assertEqual(editor.current["points"]["everyone_placed"], 9 * 1234)
+        self.assertEqual(editor.current["points"]["both_raids"], 9 * w["both_raids"])
+        for key in ("bench_rotation_10", "bench_rotation_20", "bench_rotation_both"):
+            self.assertEqual(editor.current["points"][key], 0)
+        self.assertEqual(editor.current["points"]["confirmed_signup"], 20 * w["confirmed_signup"])
+        self.assertEqual(editor.current["points"]["fill_slot"], 20 * w["fill_slot"])
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+
+    def test_gui_request_uses_flag_independently_of_offspec_checkbox(self):
+        from raid_gui import RaidApp
+
+        c = self.c
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            path.touch()
+            store = ProfileStore(Path(tmp) / "profiles.json")
+            store.observe(self.rows(n1_10="yes"), "csv", c["nights"], c["raids"])
+            store.update(
+                "csv",
+                "4",
+                label="",
+                rank="",
+                notes="private",
+                confirmed={},
+                low_priority=True,
+            )
+            app = mock.Mock()
+            app.cfg = c
+            app.profile_store = store
+            app.recruits = []
+            app.minutes.get.return_value = "1"
+            app.patience.get.return_value = "60"
+            app.improvement.get.return_value = "40"
+            app.adaptive.get.return_value = True
+            app.cross_role.get.return_value = True
+            app.tentative.get.return_value = True
+            app.mode.get.return_value = "csv"
+            app.csv_path.get.return_value = str(path)
+            app.event_text.get.return_value = ""
+            app.relationship_budget.get.return_value = "40"
+            app.relationship_enabled.get.return_value = False
+            app.use_profiles.get.return_value = False
+            app.bench_rotation_enabled.get.return_value = False
+            request = RaidApp.request(app)
+            self.assertEqual(request["low_priority_ids"], ["4"])
+            self.assertEqual(request["saved_offspecs"], {})
+            self.assertNotIn("private", json.dumps(request))
+            self.assertFalse(request["config"]["bench_rotation_enabled"])
+            self.assertTrue(c["bench_rotation_enabled"])
+            self.assertEqual(request["config"]["weights"], c["weights"])
+            app.bench_rotation_enabled.get.return_value = True
+            self.assertTrue(RaidApp.request(app)["config"]["bench_rotation_enabled"])
+
+    def test_cli_loads_flags_and_can_disable_profiles(self):
+        import contextlib
+        import io
+        import sys
+
+        c = self.c
+        rows = self.rows(n1_10="yes")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps(c))
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            store = ProfileStore(Path(tmp) / "profiles.json")
+            store.observe(rows, "csv", c["nights"], c["raids"])
+            store.update("csv", "4", label="", rank="", notes="", confirmed={}, low_priority=True)
+            args = [
+                "raid_builder",
+                str(path),
+                "--config",
+                str(cfg),
+                "--buffs",
+                str(ROOT / "config" / "buffs.json"),
+                "--player-profiles",
+                str(store.path),
+            ]
+            for disabled in (False, True):
+                with (
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        args + (["--no-player-profiles"] if disabled else []),
+                    ),
+                    mock.patch.object(rb, "solve", return_value={}) as solve,
+                    mock.patch.object(rb, "report"),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    rb.main()
+                players = solve.call_args.args[0]
+                self.assertEqual(
+                    [p.name for p in players if p.low_priority],
+                    [] if disabled else ["4"],
+                )
+
+    def test_worker_snapshot_editor_swap_and_export_privacy(self):
+        from raid_discord import messages
+
+        c = self.c
+        rows = self.rows(extra=True, n1_10="yes")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            q = dict(
+                config=c,
+                mode="csv",
+                csv_path=str(path),
+                recruits=[],
+                low_priority_ids=["4", "unknown"],
+            )
+            result = run(q)
+            self.assertEqual(result["planning_low_priority_ids"], ["4"])
+            editor = RosterEditor(result, dict(q, low_priority_ids=[]))
+            self.assertEqual(editor.current["score"], result["stats"][-1]["score"])
+            party = next(k for k, v in editor.layout.items() if any(pid == "5" for pid, r in v))
+            before = editor.current["score"]
+            editor.move("4", ("n1", None, None), party, "5")
+            self.assertEqual(editor.current["score"], before - c["weights"]["everyone_placed"])
+            edited = editor.result()
+            self.assertEqual(edited["planning_low_priority_ids"], ["4"])
+            raid = next(r for r in edited["rosters"] if not r["cancelled"])
+            self.assertTrue(any(p["player_id"] == "4" for p in raid["members"]))
+            self.assertNotIn("low_priority", json.dumps(raid))
+            self.assertNotIn("priority", " ".join(messages(edited, raid)).lower())
+            editor.undo()
+            self.assertEqual(editor.current["score"], before)
+
+
+class ExactPartyBuffs(unittest.TestCase):
+    def setUp(self):
+        self.c = config()
+        self.data = json.loads((ROOT / "config" / "buffs.json").read_text())
+        self.gbuffs = self.data["group_buffs"]
+        self.water = [b for b in self.gbuffs if b.get("slot") == "shaman_water"]
+
+    def members(self, roles):
+        rows = [row(i, r, cl, sp, n1_10="yes") for i, (r, cl, sp) in enumerate(roles)]
+        return [(p, p.role) for p in rb.players_from_rows(rows, self.c["nights"], self.c["raids"])]
+
+    def fixed_model(self, members, buffs, weight=1, excluded=()):
+        # Deliberately no objective: every feasible incumbent must have
+        # correct current-slot values, not just a proven optimal solution.
+        m = rb.cp_model.CpModel()
+        entries = [(p, r, m.NewBoolVar(f"member{i}")) for i, (p, r) in enumerate(members)]
+        for i, (_, _, v) in enumerate(entries):
+            m.Add(v == int(i not in excluded))
+        term = rb.party_buff_score_term(m, entries, buffs, 5, weight, "test")
+        solver = rb.cp_model.CpSolver()
+        self.assertEqual(solver.Solve(m), rb.cp_model.OPTIMAL)
+        return solver.Value(term)
+
+    def test_water_totems_and_auras_exact_without_optimization(self):
+        caster = [
+            ("healer", "shaman", "restoration"),
+            ("healer", "priest", "holy"),
+            ("dps", "mage", "fire"),
+            ("dps", "warlock", "destruction"),
+            ("dps", "druid", "balance"),
+        ]
+        melee = [
+            ("dps", "shaman", "enhancement"),
+            ("dps", "warrior", "fury"),
+            ("dps", "rogue", "combat"),
+            ("dps", "warrior", "arms"),
+            ("dps", "rogue", "assassination"),
+        ]
+        dual = caster[:4] + [("dps", "shaman", "elemental")]
+        for roles, expected, names in zip(
+            (caster, melee, dual),
+            (48, 5, 53),
+            (
+                {"Mana Spring Totem"},
+                {"Healing Stream Totem"},
+                {"Mana Spring Totem", "Healing Stream Totem"},
+            ),
+        ):
+            members = self.members(roles)
+            exact, active = rb.party_effects(members, self.water, 1)
+            self.assertEqual(exact, expected)
+            self.assertEqual({name for name, _ in active}, names)
+            self.assertEqual(self.fixed_model(members, self.water), exact)
+            if len(active) == 2:
+                self.assertEqual(len({p for _, providers in active for p in providers}), 2)
+        self.assertEqual(self.fixed_model(self.members(caster), self.water, excluded=(0,)), 0)
+        paladins = [
+            ("tank", "paladin", "protection"),
+            ("healer", "paladin", "holy"),
+            ("dps", "paladin", "retribution"),
+            ("dps", "mage", "fire"),
+            ("healer", "priest", "holy"),
+        ]
+        for roles in (caster, melee, dual, paladins, paladins[:1], paladins[3:], []):
+            for weight in (0, 1, 3):
+                members = self.members(roles)
+                exact, _ = rb.party_effects(members, self.gbuffs, weight)
+                self.assertEqual(self.fixed_model(members, self.gbuffs, weight), exact)
+
+    def test_fixed_roster_correction_and_score_provenance(self):
+        members = self.members(
+            [
+                ("healer", "shaman", "restoration"),
+                ("healer", "priest", "holy"),
+                ("dps", "mage", "fire"),
+                ("dps", "warlock", "destruction"),
+                ("dps", "druid", "balance"),
+            ]
+        )
+        result = dict(
+            groups={("n1", "10"): {0: members}},
+            group_buffs={("n1", "10", 0): [("Healing Stream Totem", ["P0"])]},
+            solver_stats={"score": 100, "bound": 200, "pass": "Parties"},
+            optimal=False,
+        )
+        rb.finalize_party_buffs(result, self.water, 1, 5)
+        self.assertEqual(result["solver_stats"]["score"], 143)
+        self.assertEqual(result["solver_stats"]["raw_score"], 100)
+        self.assertEqual(result["solver_stats"]["bound"], 200)
+        self.assertEqual(result["solver_stats"]["party_buff_correction"], 43)
+        self.assertEqual(result["group_buffs"][("n1", "10", 0)], [("Mana Spring Totem", ["P0"])])
+
+    def test_solver_editor_scores_and_recommendations_agree(self):
+        c = self.c
+        c["solver"].update(time_limit_seconds=3, num_workers=1, absolute_gap_points=39)
+        c["solver"]["early_stop"]["enabled"] = False
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "shaman", "restoration"),
+            ("healer", "paladin", "holy"),
+            ("dps", "mage", "fire"),
+            ("dps", "warlock", "destruction"),
+            ("dps", "priest", "shadow"),
+            ("dps", "shaman", "elemental"),
+            ("dps", "rogue", "combat"),
+            ("dps", "hunter", "marksmanship"),
+        ]
+        rows = [row(i, r, cl, sp, n1_10="yes") for i, (r, cl, sp) in enumerate(roles)]
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        result = rb.solve(players, c, self.data["buffs"], self.gbuffs)
+        output = serialize_result(rb, players, result, c, self.data["buffs"], [], [], "", {})
+        editor = RosterEditor(
+            dict(output, planning_rows=rows, planning_buffs=self.data), dict(config=c)
+        )
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+        self.assertEqual(
+            editor.current["points"]["group_buff_base"],
+            result["solver_stats"]["party_buff_points"],
+        )
+        self.assertEqual(result["solver_stats"]["party_buff_correction"], 0)
+        self.assertLessEqual(
+            result["solver_stats"]["score"], result["solver_stats"]["bound"] + 1e-6
+        )
+        for key, active in editor.current["raw"]["group_buffs"].items():
+            self.assertEqual(active, result["group_buffs"][key])
+        c["relationships"].update(max_score_loss=0, time_limit_seconds=3)
+        candidate = rb.solve_once(
+            players,
+            c,
+            self.data["buffs"],
+            self.gbuffs,
+            hint=result["xvals"],
+            relationship_pairs=[dict(a="0", b="1", kind="friend")],
+            baseline=result,
+        )
+        self.assertIsNotNone(candidate)
+        self.assertGreaterEqual(candidate["solver_stats"]["score"], result["solver_stats"]["score"])
+        self.assertEqual(candidate["solver_stats"]["party_buff_correction"], 0)
+        self.assertEqual(
+            candidate["solver_stats"]["party_buff_points"],
+            sum(
+                rb.party_effects(m, self.gbuffs, 1)[0]
+                for groups in candidate["groups"].values()
+                for m in groups.values()
+            ),
+        )
+
+
+class GuiLayout(unittest.TestCase):
+    def test_signup_source_switch_without_management_anchor(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock(spec=["mode", "events_frame", "csv_frame"])
+        app.mode.get.return_value = "csv"
+        RaidApp.switch_source(app)
+        app.events_frame.pack_forget.assert_called_once()
+        app.csv_frame.pack.assert_called_once_with(fill="x", pady=(10, 0))
+        app.mode.get.return_value = "events"
+        RaidApp.switch_source(app)
+        app.csv_frame.pack_forget.assert_called_once()
+        app.events_frame.pack.assert_called_once_with(fill="both", expand=True, pady=(10, 0))
+
+    def test_result_windows_and_warning_count(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.result = None
+        app.result_buttons = [mock.Mock() for _ in range(3)]
+        app.result_windows = {"players": mock.Mock()}
+        RaidApp.update_result_buttons(app)
+        RaidApp.open_result_window(app, "players")
+        app.result_windows["players"].deiconify.assert_not_called()
+        for button in app.result_buttons:
+            button.configure.assert_called_with(state="disabled")
+        app.result = {
+            "warnings": ["Event warning"],
+            "players": [{"name": "Example", "warnings": ["Conflict"]}],
+        }
+        RaidApp.update_result_buttons(app)
+        for button in app.result_buttons:
+            button.configure.assert_called_with(state="normal")
+        RaidApp.open_result_window(app, "players")
+        app.result_windows["players"].deiconify.assert_called_once()
+        app.result_windows["players"].lift.assert_called_once()
+        self.assertEqual(RaidApp.render_signup_warnings(app), 2)
+        app.warning_button.configure.assert_called_once_with(text="Signup warnings (2)…")
+        app.running = True
+        RaidApp.update_result_buttons(app)
+        for button in app.result_buttons:
+            button.configure.assert_called_with(state="disabled")
+
+    def test_inline_scoring_weights_validate_before_apply(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.cfg = {"weights": {"fill_slot": 10}}
+        app.weight_fields = {"fill_slot": mock.Mock()}
+        for invalid in ("oops", "-1", "1000001"):
+            app.weight_fields["fill_slot"].get.return_value = invalid
+            with mock.patch("raid_gui.messagebox.showerror") as error:
+                RaidApp.apply_weights(app)
+                error.assert_called_once()
+            self.assertEqual(app.cfg["weights"], {"fill_slot": 10})
+        app.weight_fields["fill_slot"].get.return_value = "25"
+        RaidApp.apply_weights(app)
+        self.assertEqual(app.cfg["weights"], {"fill_slot": 25})
+        app.update_calculate_button.assert_called_once()
+
+    def test_screen_dimensions_and_footer_wrapping(self):
+        from raid_gui_layout import button_rows, window_dimensions
+
+        self.assertEqual(
+            window_dimensions((1920, 1080), (1240, 820), (970, 540)),
+            ((1240, 820), (970, 540)),
+        )
+        self.assertEqual(
+            window_dimensions((1024, 600), (1240, 820), (970, 540)),
+            ((964, 500), (964, 500)),
+        )
+        for screen in ((800, 600), (1280, 720), (1366, 768), (3840, 2160)):
+            for preferred, minimum in (
+                ((1240, 820), (970, 540)),
+                ((1450, 900), (850, 520)),
+                ((600, 710), (420, 320)),
+            ):
+                size, mins = window_dimensions(screen, preferred, minimum)
+                self.assertTrue(all(0 < m <= s < d for m, s, d in zip(mins, size, screen)))
+        self.assertEqual(button_rows([150, 120, 100, 90], 500), [[0, 1, 2, 3]])
+        self.assertEqual(button_rows([150, 120, 100, 90], 300), [[0, 1], [2, 3]])
+        self.assertEqual(button_rows([200, 100], 100), [[0], [1]])
+
+    def test_selected_tabs_have_larger_state_specific_style(self):
+        from raid_gui import configure_style
+
+        with mock.patch("raid_gui.ttk.Style") as style:
+            configure_style(mock.Mock())
+        tab_map = next(
+            call.kwargs
+            for call in style.return_value.map.call_args_list
+            if call.args == ("TNotebook.Tab",)
+        )
+        pads = dict(tab_map["padding"])
+        fonts = dict(tab_map["font"])
+        self.assertTrue(all(a > b for a, b in zip(pads["selected"], pads["!selected"])))
+        self.assertGreater(fonts["selected"][1], fonts["!selected"][1])
+        self.assertEqual(fonts["selected"][2], "bold")
+
+    def test_dark_theme_text_contrast_and_widget_states(self):
+        import raid_gui_layout as palette
+        from raid_gui import configure_style
+
+        def lum(color):
+            rgb = [int(color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+            rgb = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+            return sum(a * b for a, b in zip(rgb, (0.2126, 0.7152, 0.0722)))
+
+        def ratio(a, b):
+            high, low = sorted((lum(a), lum(b)), reverse=True)
+            return (high + 0.05) / (low + 0.05)
+
+        for surface in (
+            palette.BG,
+            palette.CARD,
+            palette.INPUT,
+            palette.CONTROL,
+            palette.HOVER,
+            palette.SELECT,
+            palette.PRIMARY,
+            palette.PRIMARY_HOVER,
+            palette.TANK_ROW,
+            palette.HEALER_ROW,
+            palette.VACANT_ROW,
+        ):
+            self.assertGreaterEqual(ratio(palette.INK, surface), 4.5, surface)
+            self.assertLess(lum(surface), 0.2)
+        for color, surface in (
+            (palette.MUTED, palette.BG),
+            (palette.MUTED, palette.CONTROL),
+            (palette.ACCENT, palette.CARD),
+            (palette.DISABLED, palette.CARD),
+        ):
+            self.assertGreaterEqual(ratio(color, surface), 4.5)
+        root = mock.Mock()
+        with mock.patch("raid_gui.ttk.Style") as style:
+            configure_style(root)
+        root.option_add.assert_any_call("*Text.background", palette.INPUT)
+        root.option_add.assert_any_call("*Listbox.foreground", palette.INK)
+        root.option_add.assert_any_call("*TCombobox*Listbox.background", palette.INPUT)
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            mapping = next(
+                call.kwargs
+                for call in style.return_value.map.call_args_list
+                if call.args == (name,)
+            )
+            self.assertEqual(dict(mapping["fieldbackground"])["readonly"], palette.INPUT)
+        tree_config = next(
+            call.kwargs
+            for call in style.return_value.configure.call_args_list
+            if call.args == ("Treeview",)
+        )
+        self.assertEqual(tree_config["fieldbackground"], palette.INPUT)
+        self.assertEqual(tree_config["foreground"], palette.INK)
+
+    def test_run_controls_visible_at_minimum_size_and_across_tabs(self):
+        try:
+            import tkinter as tk
+
+            from raid_gui import RaidApp, startup_event_refs
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        try:
+            with mock.patch("raid_gui.ProfileStore", return_value=None):
+                app = RaidApp(root)
+            self.assertEqual(
+                app.event_text.get("1.0", "end").strip().splitlines(),
+                startup_event_refs(),
+            )
+            root.geometry("970x540")
+            app.status.set("Optimizing raid assignments… " * 15)
+            app.timer.set("59:59")
+            root.update_idletasks()
+            self.assertFalse(app.progress.winfo_ismapped())
+            app.progress.grid()
+            app.progress.start(12)
+            for tab in (app.setup, app.rosters, app.player_management, app.settings):
+                app.tabs.select(tab)
+                root.update_idletasks()
+                root.update()
+                for widget in (
+                    app.run_button,
+                    app.cancel_button,
+                    app.reset_week_button,
+                    app.progress,
+                    app.status_label,
+                ):
+                    self.assertTrue(widget.winfo_ismapped())
+                    self.assertGreater(widget.winfo_width(), 5)
+                    self.assertGreaterEqual(widget.winfo_rootx(), root.winfo_rootx())
+                    self.assertLessEqual(
+                        widget.winfo_rootx() + widget.winfo_width(),
+                        root.winfo_rootx() + root.winfo_width(),
+                    )
+                    self.assertLessEqual(
+                        widget.winfo_rooty() + widget.winfo_height(),
+                        root.winfo_rooty() + root.winfo_height(),
+                    )
+                self.assertGreater(app.progress.winfo_width(), 50)
+            app.finish()
+            root.update_idletasks()
+            self.assertFalse(app.progress.winfo_ismapped())
+        finally:
+            root.destroy()
+
+    def test_visual_editor_and_export_widgets(self):
+        try:
+            import tkinter as tk
+
+            from raid_discord_ui import DiscordExportDialog
+            from raid_gui import configure_style
+            from raid_visual_editor_ui import VisualRosterEditorDialog
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        try:
+            from types import SimpleNamespace
+
+            configure_style(root)
+            c = config()
+            roles = (
+                [
+                    ("tank", "warrior", "protection"),
+                    ("tank", "druid", "feral"),
+                    ("healer", "priest", "holy"),
+                    ("healer", "shaman", "restoration"),
+                ]
+                + [("dps", "mage", "fire")] * 5
+                + [("dps", "hunter", "marksmanship")]
+            )
+            rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+            rows.append(row(10, "dps", "mage", "fire", n1_10="yes"))
+            members = [
+                dict(
+                    player_id=str(i),
+                    name=f"P{i}",
+                    role=r,
+                    cls=cl,
+                    spec=s,
+                    offspec=False,
+                )
+                for i, (r, cl, s) in enumerate(roles)
+            ]
+            raid = dict(
+                night_key="n1",
+                night="Tuesday",
+                name="Barrow Deeps",
+                raid_type="10",
+                run=1,
+                size=10,
+                cancelled=False,
+                roles={"tank": 2, "healer": 2, "dps": 6},
+                members=members,
+                groups=[
+                    dict(number=1, members=members[:5]),
+                    dict(number=2, members=members[5:]),
+                ],
+            )
+            app = SimpleNamespace(
+                root=root,
+                result=dict(rosters=[raid], planning_rows=rows, profile_source="csv"),
+                last_successful_request=dict(config=c, cross_role=True),
+            )
+            board = VisualRosterEditorDialog(app)
+            root.update_idletasks()
+            root.update()
+            a = ("n1", "10", 0)
+            b = ("n1", "10", 1)
+
+            def event_for(node):
+                x1, y1, x2, y2 = next(box for box, target in board.targets if target == node)
+                return SimpleNamespace(
+                    x=int((x1 + x2) / 2 - board.canvas.canvasx(0)),
+                    y=int((y1 + y2) / 2 - board.canvas.canvasy(0)),
+                )
+
+            self.assertEqual(len(board.cards), 11)
+            original_geometry = board.window.geometry()
+            board.maximize_btn.invoke()
+            root.update()
+            self.assertEqual(board.maximize_btn.cget("text"), "Restore window")
+            self.assertGreaterEqual(
+                board.window.winfo_width(), int(original_geometry.split("x")[0])
+            )
+            board.maximize_btn.invoke()
+            root.update()
+            self.assertEqual(board.window.geometry(), original_geometry)
+            self.assertEqual(board.maximize_btn.cget("text"), "Maximize window")
+
+            def dimensions(node):
+                x1, y1, x2, y2 = next(box for box, target in board.targets if target == node)
+                return x2 - x1, y2 - y1
+
+            raid_node = (a, "4")
+            bench_node = (("n1", None, None), "10")
+            raid_size = dimensions(raid_node)
+            bench_size = dimensions(bench_node)
+            for zoom in (80, 120, 100):
+                board.set_zoom(zoom)
+                root.update()
+                self.assertEqual(board.zoom_reset.cget("text"), f"{zoom}%")
+                for actual, normal in zip(dimensions(raid_node), raid_size):
+                    self.assertAlmostEqual(actual, normal * zoom / 100)
+                for actual, normal in zip(dimensions(bench_node), bench_size):
+                    self.assertAlmostEqual(actual, normal * zoom / 100)
+                self.assertEqual(board.at(event_for(bench_node)), bench_node)
+                self.assertEqual(board.at(event_for(raid_node)), raid_node)
+                # The rendered card and text scale, not just the hit rectangles.
+                expected_font = board.names if zoom == 100 else board.zoom_names
+                for node in (raid_node, bench_node):
+                    x1, y1, x2, y2 = next(box for box, target in board.targets if target == node)
+                    self.assertAlmostEqual(max(board.canvas.coords(board.cards[node])[::2]), x2)
+                    self.assertAlmostEqual(max(board.canvas.coords(board.cards[node])[1::2]), y2)
+                    self.assertIn(
+                        str(expected_font),
+                        [
+                            board.canvas.itemcget(item, "font")
+                            for item in board.canvas.find_overlapping(x1, y1, x2, y2)
+                            if board.canvas.type(item) == "text"
+                        ],
+                    )
+                _, _, max_x, max_y = (float(v) for v in board.canvas.cget("scrollregion").split())
+                self.assertTrue(
+                    all(box[2] <= max_x and box[3] <= max_y for box, _ in board.targets)
+                )
+                source = event_for(raid_node)
+                dest = event_for((b, "5"))
+                board.press(source)
+                board.motion(dest)
+                board.release(dest)
+                self.assertIn(("4", "dps"), board.editor.layout[b])
+                self.assertIn(("5", "dps"), board.editor.layout[a])
+                board.undo()
+                self.assertIn(("4", "dps"), board.editor.layout[a])
+                # A zoomed bench card can replace a raid card and Undo restores both.
+                board.press(event_for(bench_node))
+                board.motion(event_for(raid_node))
+                board.release(event_for(raid_node))
+                self.assertIn(("10", "dps"), board.editor.layout[a])
+                self.assertIn("4", board.editor.bench("n1"))
+                board.undo()
+                self.assertIn("10", board.editor.bench("n1"))
+                self.assertIn(("4", "dps"), board.editor.layout[a])
+            board.set_zoom(1)
+            self.assertEqual(board.zoom, 60)
+            self.assertEqual(str(board.zoom_out.cget("state")), "disabled")
+            board.set_zoom(999)
+            self.assertEqual(board.zoom, 160)
+            self.assertEqual(str(board.zoom_in.cget("state")), "disabled")
+            board.zoom_reset.invoke()
+            self.assertEqual(board.zoom, 100)
+            board.zoom_wheel(SimpleNamespace(delta=-120))
+            self.assertEqual(board.zoom, 90)
+            board.zoom_reset.invoke()
+            board.reset()
+            self.assertIn(("5", "dps"), board.editor.layout[b])
+            board.window.destroy()
+            rows[0]["discord_id"] = "123456789012345670"
+            export = DiscordExportDialog(app)
+            root.update_idletasks()
+            root.update()
+            self.assertEqual(export.full_image.size, (1220, 536))
+            self.assertIsNotNone(export.image_photo)
+            self.assertTrue(export.image_canvas.find_all())
+            self.assertEqual(export.preview.get("1.0", "end-1c"), "<@123456789012345670>")
+            export.copy_message_button.invoke()
+            self.assertEqual(root.clipboard_get(), "<@123456789012345670>")
+            rows[0].pop("discord_id")
+            export.refresh()
+            self.assertEqual(export.preview.get("1.0", "end-1c"), "")
+            self.assertEqual(str(export.copy_message_button.cget("state")), "disabled")
+            self.assertIsNotNone(export.full_image)
+            export.window.destroy()
+        finally:
+            root.destroy()
+
+    def test_high_dpi_minimum_keeps_roster_usable(self):
+        import tkinter as tk
+
+        from raid_gui import RaidApp
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        try:
+            root.tk.call("tk", "scaling", 2.0)
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch(
+                    "raid_gui.ProfileStore",
+                    return_value=ProfileStore(Path(tmp) / "profiles.json"),
+                ):
+                    app = RaidApp(root)
+                w, h = root.minsize()
+                root.geometry(f"{w}x{h}+0+0")
+                app.tabs.select(app.rosters)
+                app.raid_title.set("Night 1 (Tue) · Barrow Deeps (10) — Parse Night (edited)")
+                app.raid_desc.set(
+                    "10/10 seats · 2 tanks / 2 healers / 6 DPS · 3 melee / 3 ranged · 500 buff points\nMedian parse avg 88.2 · 10/10 known · 8,800 parse points"
+                )
+                root.update_idletasks()
+                root.update()
+                root.update_idletasks()
+                self.assertTrue(app.summary_compact.winfo_ismapped())
+                self.assertGreaterEqual(app.party_tree.winfo_height(), 85)
+        finally:
+            root.destroy()
+
+    def test_all_pages_and_dialogs_at_small_window_sizes(self):
+        """Real Tk geometry checks, including every custom modal and nested tab."""
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+
+            from player_profiles_ui import ProfilesDialog
+            from player_relationships_ui import RelationshipsDialog
+            from raid_attendance_ui import AttendanceDialog
+            from raid_discord_ui import DiscordExportDialog
+            from raid_editor_ui import RosterEditorDialog
+            from raid_gui import RaidApp
+            from raid_helper_draft_ui import RaidHelperDraftDialog
+            from raid_visual_editor_ui import VisualRosterEditorDialog
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+
+        def settle():
+            root.update_idletasks()
+            root.update()
+            root.update_idletasks()
+
+        def descendants(w):
+            for child in w.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        def check_visible(w, within):
+            self.assertTrue(w.winfo_ismapped(), str(w))
+            self.assertGreater(w.winfo_width(), 5, str(w))
+            self.assertGreater(w.winfo_height(), 5, str(w))
+            self.assertGreaterEqual(w.winfo_rootx(), within.winfo_rootx() - 1, str(w))
+            self.assertGreaterEqual(w.winfo_rooty(), within.winfo_rooty() - 1, str(w))
+            self.assertLessEqual(
+                w.winfo_rootx() + w.winfo_width(),
+                within.winfo_rootx() + within.winfo_width() + 1,
+                str(w),
+            )
+            self.assertLessEqual(
+                w.winfo_rooty() + w.winfo_height(),
+                within.winfo_rooty() + within.winfo_height() + 1,
+                str(w),
+            )
+
+        def at_minimum(w):
+            x, y = w.minsize()
+            w.geometry(f"{x}x{y}+0+0")
+            settle()
+
+        def check_buttons(w, labels):
+            for label in labels:
+                matches = [
+                    b
+                    for b in descendants(w)
+                    if isinstance(b, ttk.Button) and b.cget("text") == label
+                ]
+                self.assertTrue(matches, label)
+                for b in matches:
+                    check_visible(b, w)
+                    self.assertGreaterEqual(b.winfo_height(), b.winfo_reqheight() - 1, label)
+
+        def check_forms(w):
+            for holder in (
+                x for x in descendants(w) if hasattr(x, "viewport") and hasattr(x, "form")
+            ):
+                check_visible(holder.viewport, w)
+                canvas = holder.viewport
+                for view in (canvas.yview, canvas.xview):
+                    view("moveto", 1)
+                    settle()
+                    self.assertAlmostEqual(view()[1], 1.0, places=2)
+                    view("moveto", 0)
+                    settle()
+
+        callback_errors = []
+        root.report_callback_exception = lambda *error: callback_errors.append(error)
+        try:
+            root.tk.call("tk", "scaling", 1.5)
+            with tempfile.TemporaryDirectory() as directory:
+                store = ProfileStore(Path(directory) / "profiles.json")
+                with mock.patch("raid_gui.ProfileStore", return_value=store):
+                    app = RaidApp(root)
+                self.assertEqual(app.calculate_button.cget("text"), "1 additional raid")
+                self.assertFalse(hasattr(app, "explain_button"))
+                rotation_check = next(
+                    w
+                    for w in descendants(app.setup)
+                    if isinstance(w, ttk.Checkbutton) and w.cget("text") == "Use bench rotation"
+                )
+                self.assertTrue(app.bench_rotation_enabled.get())
+                rotation_check.invoke()
+                self.assertFalse(app.bench_rotation_enabled.get())
+                rotation_check.invoke()
+                self.assertTrue(app.bench_rotation_enabled.get())
+                at_minimum(root)
+                self.assertTrue(app.summary_compact.winfo_ismapped())
+                self.assertFalse(app.summary_cards.winfo_ismapped())
+                self.assertEqual(
+                    [app.tabs.tab(t, "text") for t in app.tabs.tabs()],
+                    ["Setup", "Raid rosters", "Player Management", "Settings"],
+                )
+                for tab, display in (
+                    (app.setup, app.setup_scroll.viewport),
+                    (app.player_management, app.management_scroll.viewport),
+                    (app.settings, app.settings_scroll.viewport),
+                ):
+                    app.tabs.select(tab)
+                    settle()
+                    check_visible(display, root)
+                    check_forms(tab)
+                app.tabs.select(app.player_management)
+                settle()
+                management_labels = [
+                    "Player profiles…",
+                    "Warcraft Logs parses…",
+                    "Player relationships…",
+                    "Attendance history…",
+                ]
+                # The launch buttons must fit without scrolling, including
+                # inside the actual canvas viewport (not merely the root).
+                app.management_scroll.viewport.yview_moveto(0)
+                settle()
+                check_buttons(app.management_scroll.viewport, management_labels)
+                self.assertFalse(
+                    any(
+                        isinstance(b, ttk.Button) and b.cget("text") in management_labels
+                        for b in descendants(app.setup)
+                    )
+                )
+                app.tabs.select(app.rosters)
+                settle()
+                check_buttons(
+                    root,
+                    [
+                        "Player schedule…",
+                        "Signup warnings…",
+                        "Full report…",
+                        "Discord export…",
+                        "Edit raid rosters…",
+                    ],
+                )
+                self.assertTrue(all(b.instate(["disabled"]) for b in app.result_buttons))
+                for tab, display in zip(
+                    app.raid_tabs.tabs(),
+                    (app.party_tree, app.party_buffs, app.effect_tree),
+                ):
+                    app.raid_tabs.select(tab)
+                    settle()
+                    check_visible(display, root)
+                    # Header-only or one-row slivers are not usable.
+                    self.assertGreaterEqual(display.winfo_height(), 85, str(display))
+                root.geometry("1100x780+0+0")
+                settle()
+                self.assertTrue(app.summary_cards.winfo_ismapped())
+                self.assertFalse(app.summary_compact.winfo_ismapped())
+                at_minimum(root)
+                roles = [
+                    ("tank", "warrior", "protection"),
+                    ("tank", "druid", "feral"),
+                    ("healer", "priest", "holy"),
+                    ("healer", "shaman", "restoration"),
+                ] + [("dps", "mage", "fire")] * 6
+                rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+                members = [
+                    dict(
+                        player_id=str(i),
+                        name=f"P{i}",
+                        role=r,
+                        cls=cl,
+                        spec=s,
+                        offspec=False,
+                    )
+                    for i, (r, cl, s) in enumerate(roles)
+                ]
+                raid = dict(
+                    night_key="n1",
+                    night="Tuesday",
+                    name="Barrow Deeps",
+                    raid_type="10",
+                    run=1,
+                    size=10,
+                    cancelled=False,
+                    roles={"tank": 2, "healer": 2, "dps": 6},
+                    mix={"melee": 0, "ranged": 6},
+                    shortages={},
+                    score=120,
+                    effects=[],
+                    members=members,
+                    groups=[
+                        dict(number=1, members=members[:5], buffs=[]),
+                        dict(number=2, members=members[5:], buffs=[]),
+                    ],
+                )
+                # Hold a completed roster snapshot for the dialogs; no live API calls.
+                app.result = dict(
+                    rosters=[raid],
+                    planning_rows=rows,
+                    profile_source="csv",
+                    players=[],
+                    metrics=dict(
+                        raids=1,
+                        filled=10,
+                        capacity=10,
+                        placed=10,
+                        eligible=10,
+                        both=0,
+                        both_possible=0,
+                    ),
+                )
+                app.last_successful_request = dict(config=config(), cross_role=True)
+                store.observe(
+                    [dict(r, profile_id_stable="yes") for r in rows],
+                    "raid-helper",
+                    app.cfg["nights"],
+                    app.cfg["raids"],
+                )
+                app.render()
+                settle()
+                app.raid_tabs.select(0)
+                settle()
+                self.assertEqual(len(app.party_tree.get_children()), 10)
+                check_visible(app.party_tree, root)
+                self.assertGreaterEqual(app.party_tree.winfo_height(), 85)
+                for name, display, labels in (
+                    ("players", app.player_tree, ["Export CSV…", "Close"]),
+                    ("signup_warnings", app.signup_warning_text, ["Close"]),
+                    (
+                        "report",
+                        app.report_text,
+                        ["Save text report…", "Copy report", "Close"],
+                    ),
+                    (
+                        "comparison",
+                        app.comparison_text,
+                        [
+                            "Save current as baseline",
+                            "Clear baseline",
+                            "Copy comparison",
+                            "Close",
+                        ],
+                    ),
+                ):
+                    win = app.result_windows[name]
+                    self.assertFalse(win.winfo_ismapped())
+                    app.open_result_window(name)
+                    at_minimum(win)
+                    check_visible(display, win)
+                    check_buttons(win, labels)
+                    win.withdraw()
+                    settle()
+                    self.assertFalse(win.winfo_ismapped())
+                for cls, labels in (
+                    (ProfilesDialog, ["Save profile", "Close"]),
+                    (AttendanceDialog, ["‹ Older", "Newer ›", "Refresh", "Close"]),
+                    (
+                        RelationshipsDialog,
+                        ["Add / replace", "Remove selected", "Close"],
+                    ),
+                    (
+                        VisualRosterEditorDialog,
+                        [
+                            "Maximize window",
+                            "−",
+                            "100%",
+                            "+",
+                            "Undo",
+                            "Reset draft",
+                            "Apply changes",
+                            "Discard / close",
+                        ],
+                    ),
+                    (
+                        RosterEditorDialog,
+                        ["Undo", "Reset draft", "Apply changes", "Discard / close"],
+                    ),
+                    (
+                        DiscordExportDialog,
+                        [
+                            "Copy message",
+                            "Copy image",
+                            "Save image…",
+                            "Save all images…",
+                            "Close",
+                        ],
+                    ),
+                ):
+                    dialog = cls(app)
+                    w = dialog.window
+                    with self.subTest(dialog=cls.__name__):
+                        at_minimum(w)
+                        check_buttons(w, labels)
+                        check_forms(w)
+                        if isinstance(dialog, ProfilesDialog):
+                            p = store.data["raid-helper"]["0"]
+                            store.update(
+                                "raid-helper",
+                                "0",
+                                label=p["label"],
+                                rank="DormantRank",
+                                notes=p["notes"],
+                                confirmed=p["confirmed"],
+                            )
+                            self.assertNotIn("Rank", dialog.tree["columns"])
+                            self.assertFalse(hasattr(dialog, "rank"))
+                            dialog.search.set("DormantRank")
+                            settle()
+                            self.assertFalse(dialog.tree.get_children())
+                            dialog.search.set("")
+                            dialog.refresh(choose=("raid-helper", "0"))
+                            settle()
+                            dialog.select()
+                            dialog.label.set("Test tank")
+                            dialog.low_priority.set(True)
+                            dialog.save()
+                            self.assertEqual(store.data["raid-helper"]["0"]["label"], "Test tank")
+                            self.assertTrue(store.data["raid-helper"]["0"]["low_priority"])
+                            self.assertEqual(store.data["raid-helper"]["0"]["rank"], "DormantRank")
+                        if isinstance(dialog, DiscordExportDialog):
+                            check_visible(dialog.image_canvas, w)
+                            draft = RaidHelperDraftDialog(w, app.result)
+                            at_minimum(draft.window)
+                            check_buttons(
+                                draft.window,
+                                [
+                                    "Check / refresh",
+                                    "Sync comp (experimental)",
+                                    "Publish Confirm / Cancel",
+                                    "Back to export",
+                                ],
+                            )
+                            self.assertFalse(draft.save_btn.winfo_ismapped())
+                            self.assertFalse(draft.open_btn.winfo_ismapped())
+                            self.assertTrue(draft.save_btn.instate(["disabled"]))
+                            self.assertTrue(draft.open_btn.instate(["disabled"]))
+                            check_visible(draft.preview, draft.window)
+                            draft.close()
+                        if isinstance(dialog, (VisualRosterEditorDialog, RosterEditorDialog)):
+                            if isinstance(dialog, VisualRosterEditorDialog):
+                                check_visible(dialog.canvas, w)
+                                dialog.node = (("n1", "10", 0), "4")
+                                dialog.selection()
+                            else:
+                                check_visible(dialog.tree, w)
+                                key = next(
+                                    k
+                                    for k, v in dialog.nodes.items()
+                                    if v == (("n1", "10", 0), "4")
+                                )
+                                dialog.tree.selection_set(key)
+                                settle()
+                            dialog.pick_destination()
+                            settle()
+                            picker = next(
+                                x for x in w.winfo_children() if isinstance(x, tk.Toplevel)
+                            )
+                            at_minimum(picker)
+                            check_buttons(picker, ["Move / swap", "Cancel"])
+                            picker.destroy()
+                    w.destroy()
+                for action, labels in ((app.add_recruit, ["Add PUG", "Cancel"]),):
+                    action()
+                    settle()
+                    w = next(
+                        x
+                        for x in root.winfo_children()
+                        if isinstance(x, tk.Toplevel) and x.winfo_ismapped()
+                    )
+                    at_minimum(w)
+                    check_buttons(w, labels)
+                    check_forms(w)
+                    w.destroy()
+            self.assertFalse(callback_errors, callback_errors)
+        finally:
+            root.destroy()
+
+
+class LockoutOverride(unittest.TestCase):
+    def setup_editor(self, second_sunday=False):
+        c = config()
+        base = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        rows = []
+        rosters = []
+        for group, n, raid_run in [(0, "n1", 1), (1, "n2", 1)] + (
+            [(2, "n2", 2)] if second_sunday else []
+        ):
+            members = []
+            for i, (r, cl, s) in enumerate(base):
+                pid = group * 10 + i
+                marks = {n + "_10": "yes"}
+                if pid == 14:
+                    marks["n1_10"] = "yes"
+                rows.append(row(pid, r, cl, s, **marks))
+                members.append(dict(player_id=str(pid), role=r))
+            rosters.append(
+                dict(
+                    night_key=n,
+                    raid_type="10",
+                    run=raid_run,
+                    size=10,
+                    cancelled=False,
+                    groups=[
+                        dict(number=1, members=members[:5]),
+                        dict(number=2, members=members[5:]),
+                    ],
+                )
+            )
+        ed = RosterEditor(
+            dict(rosters=rosters, planning_rows=rows), dict(config=c, cross_role=True)
+        )
+        rid = ed.by_type["10"][0]
+        return ed, ("n1", None, None), ("n1", rid, 0), ("n2", rid, 0)
+
+    def test_decline_confirm_and_undo_cross_night_lockout(self):
+        from raid_editor import AssignmentConflict
+        from raid_editor_ui import move_with_confirmation
+
+        ed, bench, tue, sun = self.setup_editor()
+        original = {k: list(v) for k, v in ed.layout.items()}
+        self.assertIn("14", dict(ed.bench_groups("n1"))["Lockout conflict"])
+        with self.assertRaises(AssignmentConflict) as conflict:
+            ed.move("14", bench, tue, "4")
+        self.assertIn("same raid-type lockout", str(conflict.exception))
+        self.assertIn("bench", str(conflict.exception))
+        self.assertEqual(ed.layout, original)
+        self.assertFalse(ed.history)
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=False):
+            self.assertFalse(move_with_confirmation(ed, (bench, "14"), (tue, "4"), mock.Mock()))
+        self.assertEqual(ed.layout, original)
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=True) as ask:
+            self.assertTrue(move_with_confirmation(ed, (bench, "14"), (tue, "4"), mock.Mock()))
+        ask.assert_called_once()
+        self.assertIn(("14", "dps"), ed.layout[tue])
+        self.assertNotIn(("14", "dps"), ed.layout[sun])
+        self.assertIn("14", ed.bench("n2"))
+        self.assertIn("4", ed.bench("n1"))
+        self.assertIn("14", dict(ed.bench_groups("n2"))["Lockout conflict"])
+        self.assertIn("4", dict(ed.bench_groups("n1"))["10-man only"])
+        ed.validate(ed.layout)
+        self.assertEqual(len(ed.history), 1)
+        ed.undo()
+        self.assertEqual(ed.layout, original)
+        self.assertIn("14", dict(ed.bench_groups("n1"))["Lockout conflict"])
+        # Lockout approval never grants an unsigned raid.
+        with self.assertRaisesRegex(ValueError, "did not sign up"):
+            ed.move("0", tue, sun, "10", resolve_conflicts=True)
+        self.assertEqual(ed.layout, original)
+
+    def test_conflict_can_create_repairable_unfilled_earlier_raid(self):
+        ed, bench, tue, sun = self.setup_editor(second_sunday=True)
+        ed.move("14", bench, tue, "4", resolve_conflicts=True)
+        self.assertEqual(len(ed.layout[sun]), 4)
+        self.assertTrue(any("Earlier 10-man" in w for w in ed.current["warnings"]))
+        with self.assertRaisesRegex(ValueError, "Earlier 10-man"):
+            ed.result()
+        ed.undo()
+        self.assertFalse(ed.current["structural_warnings"])
+
+    def test_cross_night_swap_resolves_both_same_night_conflicts(self):
+        from raid_editor import AssignmentConflict
+
+        c = config()
+        rows = {}
+        rosters = []
+        for n, t in (("n1", "10"), ("n2", "10"), ("n1", "20"), ("n2", "20")):
+            roles = [
+                ("tank", "warrior", "protection"),
+                ("tank", "druid", "feral"),
+                ("healer", "priest", "holy"),
+                ("healer", "shaman", "restoration"),
+            ]
+            if t == "20":
+                roles += [
+                    ("healer", "priest", "holy"),
+                    ("healer", "druid", "restoration"),
+                ]
+            roles += [("dps", "mage", "fire")] * (int(t) - len(roles))
+            members = []
+            for i, (r, cl, s) in enumerate(roles):
+                pid = f"{n}-{t}-{i}"
+                if r == "dps" and i == int(t) - 1:
+                    pid = "A" if (n, t) in (("n1", "10"), ("n2", "20")) else "B"
+                if pid not in rows:
+                    rows[pid] = row(pid, r, cl, s)
+                rows[pid][f"{n}_{t}"] = "yes"
+                members.append(dict(player_id=pid, role=r))
+            rosters.append(
+                dict(
+                    night_key=n,
+                    raid_type=t,
+                    run=1,
+                    size=int(t),
+                    cancelled=False,
+                    groups=[
+                        dict(number=j // 5 + 1, members=members[j : j + 5])
+                        for j in range(0, int(t), 5)
+                    ],
+                )
+            )
+        # Both players must explicitly sign up for the desired swapped raid.
+        rows["A"]["n2_10"] = "yes"
+        rows["B"]["n1_10"] = "yes"
+        ed = RosterEditor(
+            dict(rosters=rosters, planning_rows=list(rows.values())),
+            dict(config=c, cross_role=True),
+        )
+        rid = ed.by_type["10"][0]
+        a = ("n1", rid, 1)
+        b = ("n2", rid, 1)
+        with self.assertRaises(AssignmentConflict) as e:
+            ed.move("A", a, b, "B")
+        self.assertEqual(len(e.exception.conflicts), 2)
+        self.assertTrue(all(not entry[4] for entry in e.exception.conflicts))
+        ed.move("A", a, b, "B", resolve_conflicts=True)
+        self.assertIn(("A", "dps"), ed.layout[b])
+        self.assertIn(("B", "dps"), ed.layout[a])
+        self.assertEqual(sum(p == "A" for group in ed.layout.values() for p, r in group), 1)
+        self.assertEqual(sum(p == "B" for group in ed.layout.values() for p, r in group), 1)
+        self.assertNotIn("A", ed.bench("n2"))
+        self.assertNotIn("B", ed.bench("n1"))
+        ed.validate(ed.layout)
+
+    def test_icons_use_actual_assigned_role_and_spec(self):
+        from raid_visual_editor_ui import draw_role_icon, role_icon_kind
+
+        c = config()
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("healer", "shaman", "restoration"),
+            ("healer", "druid", "restoration"),
+            ("dps", "hunter", "survival"),
+            ("dps", "hunter", "marksmanship"),
+            ("dps", "rogue", "combat"),
+            ("dps", "hunter", "beast mastery"),
+            ("dps", "mage", "fire"),
+            ("dps", "priest", "shadow"),
+        ]
+        players = rb.players_from_rows(
+            [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)],
+            c["nights"],
+            c["raids"],
+        )
+        self.assertEqual(
+            [role_icon_kind(p) for p in players],
+            [
+                "tank",
+                "healer",
+                "healer",
+                "melee",
+                "hunter",
+                "melee",
+                "hunter",
+                "caster",
+                "caster",
+            ],
+        )
+        self.assertEqual(role_icon_kind(players[0], "dps"), "melee")
+        self.assertEqual(role_icon_kind(players[1], "dps"), "caster")
+        self.assertEqual(role_icon_kind(players[2], "dps"), "caster")
+        self.assertEqual(players[4].dps_style("dps"), "ranged")
+        self.assertEqual(players[7].dps_style("dps"), "ranged")
+        for kind in ("tank", "healer", "hunter", "caster", "melee", "unknown"):
+            canvas = mock.Mock()
+            draw_role_icon(canvas, 20, 20, kind)
+            self.assertTrue(canvas.method_calls)
+
+
+class EditorApplyConfirmation(unittest.TestCase):
+    def test_confirmation_threshold_and_decline(self):
+        from raid_editor_ui import RosterEditorDialog
+        from raid_visual_editor_ui import VisualRosterEditorDialog
+
+        self.assertIs(VisualRosterEditorDialog.apply, RosterEditorDialog.apply)
+        for delta, approved in (
+            (-41, True),
+            (-40, True),
+            (-40, False),
+            (-39, False),
+            (-1, False),
+            (0, False),
+            (40, False),
+            (100, False),
+        ):
+            with self.subTest(delta=delta, approved=approved):
+                dialog = mock.Mock()
+                dialog.editor.baseline = {"score": 1000}
+                dialog.editor.current = {"score": 1000 + delta}
+                original = dialog.app.result
+                with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=approved) as ask:
+                    RosterEditorDialog.apply(dialog)
+                self.assertEqual(ask.call_count, int(delta <= -40))
+                if delta <= -40 and not approved:
+                    self.assertIs(dialog.app.result, original)
+                    dialog.window.destroy.assert_not_called()
+                    dialog.app.render.assert_not_called()
+                else:
+                    self.assertIs(dialog.app.result, dialog.editor.result.return_value)
+                    dialog.window.destroy.assert_called_once()
+                    dialog.app.render.assert_called_once()
+
+    def test_invalid_roster_still_blocked(self):
+        from raid_editor_ui import RosterEditorDialog
+
+        dialog = mock.Mock()
+        dialog.editor.baseline = {"score": 1000}
+        dialog.editor.current = {"score": 999}
+        dialog.editor.result.side_effect = ValueError("Incomplete roster")
+        original = dialog.app.result
+        with (
+            mock.patch("raid_editor_ui.messagebox.askyesno") as ask,
+            mock.patch("raid_editor_ui.messagebox.showwarning") as warning,
+        ):
+            RosterEditorDialog.apply(dialog)
+        warning.assert_called_once()
+        ask.assert_not_called()
+        self.assertIs(dialog.app.result, original)
+        dialog.window.destroy.assert_not_called()
+
+
+class BenchAvailability(unittest.TestCase):
+    def make_editor(self, large_size=20, lockouts=False):
+        c = config()
+        c["raids"]["20"]["size"] = large_size
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+        rows[5]["n1_20"] = "yes"
+        rows += [
+            row("A", "dps", "mage", "fire", n1_10="yes", n1_20="absent", n2_20="yes"),
+            row("B", "dps", "mage", "fire", n1_20="yes", n2_10="yes"),
+            row(
+                "C",
+                "dps",
+                "mage",
+                "fire",
+                n1_10="yes",
+                n1_20="yes",
+                n1_20_status="tentative",
+            ),
+            row("D", "dps", "mage", "fire", n2_10="yes", n2_20="yes"),
+        ]
+        members = [dict(player_id=str(i), role=r) for i, (r, _, _) in enumerate(roles)]
+        roster = dict(
+            night_key="n1",
+            raid_type="10",
+            run=1,
+            size=10,
+            cancelled=False,
+            groups=[
+                dict(number=1, members=members[:5]),
+                dict(number=2, members=members[5:]),
+            ],
+        )
+        rosters = [roster]
+        if lockouts:
+            rows[5].update(n2_10="yes", n2_20="yes")
+            for pid in ("A", "C"):
+                next(r for r in rows if r["player"] == pid)["n2_10"] = "yes"
+            rows.append(row("X", "dps", "mage", "fire", n1_10="yes", n1_20="yes", n2_20="yes"))
+            rows.append(row("Y", "dps", "mage", "fire", n1_10="yes", n1_20="yes"))
+            for raid_type, existing, needed in (
+                ("10", ["A", "B", "C"], roles[:7]),
+                (
+                    "20",
+                    ["X"],
+                    roles[:4]
+                    + [
+                        ("healer", "druid", "restoration"),
+                        ("healer", "paladin", "holy"),
+                    ]
+                    + [("dps", "mage", "fire")] * (large_size - 7),
+                ),
+            ):
+                members = [dict(player_id=pid, role="dps") for pid in existing]
+                for i, (role, cls, spec) in enumerate(needed):
+                    pid = f"sun{raid_type}-{i}"
+                    rows.append(row(pid, role, cls, spec, **{f"n2_{raid_type}": "yes"}))
+                    members.append(dict(player_id=pid, role=role))
+                rosters.append(
+                    dict(
+                        night_key="n2",
+                        raid_type=raid_type,
+                        run=1,
+                        size=int(c["raids"][raid_type]["size"]),
+                        cancelled=False,
+                        groups=[
+                            dict(number=i // 5 + 1, members=members[i : i + 5])
+                            for i in range(0, len(members), 5)
+                        ],
+                    )
+                )
+        return RosterEditor(
+            dict(rosters=rosters, planning_rows=rows), dict(config=c, cross_role=True)
+        )
+
+    def test_nightly_categories_and_automatic_regrouping(self):
+        ed = self.make_editor()
+        self.assertEqual(
+            ed.bench_groups("n1"),
+            [
+                ("10-man only", ["A"]),
+                ("20-man only", ["B"]),
+                ("Both raid sizes", ["C"]),
+            ],
+        )
+        self.assertEqual(
+            ed.bench_groups("n2"),
+            [
+                ("10-man only", ["B"]),
+                ("20-man only", ["A"]),
+                ("Both raid sizes", ["D"]),
+            ],
+        )
+        bench = ("n1", None, None)
+        party = ("n1", "10", 1)
+        with self.assertRaisesRegex(ValueError, "did not sign up"):
+            ed.move("B", bench, party, "5")
+        ed.move("A", bench, party, "5")
+        self.assertEqual(
+            dict(ed.bench_groups("n1")),
+            {"10-man only": [], "20-man only": ["B"], "Both raid sizes": ["5", "C"]},
+        )
+        ed.undo()
+        self.assertEqual(dict(ed.bench_groups("n1"))["10-man only"], ["A"])
+        self.assertEqual(dict(self.make_editor(25).bench_groups("n1"))["25-man only"], ["B"])
+
+    def test_unsigned_move_requires_confirmation_and_persists_only_in_edited_roster(
+        self,
+    ):
+        from raid_editor import RosterEditor, UnsignedAssignment
+        from raid_editor_ui import move_with_confirmation
+
+        ed = self.make_editor()
+        original_rows = ed.original["planning_rows"]
+        next(r for r in original_rows if r["player"] == "B")["n1_20_spec"] = "frost"
+        ed = RosterEditor(ed.original, ed.request)
+        bench, party = ("n1", None, None), ("n1", "10", 1)
+        original = {k: list(v) for k, v in ed.layout.items()}
+        original_points = ed.current["points"]["confirmed_signup"]
+        with self.assertRaises(UnsignedAssignment) as e:
+            ed.move("B", bench, party, "5")
+        self.assertIn("did not sign up", str(e.exception))
+        self.assertIn("Mage / Frost", str(e.exception))
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=False):
+            self.assertFalse(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
+        self.assertEqual(ed.layout, original)
+        self.assertFalse(ed.history)
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=True) as ask:
+            self.assertTrue(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
+        ask.assert_called_once()
+        self.assertIn(("B", "dps"), ed.layout[party])
+        self.assertEqual(ed.profile("B", party).spec, "frost")
+        self.assertNotIn(("n1", "10"), ed.by_id["B"].avail)
+        self.assertEqual(ed.rows, original_rows)
+        self.assertLess(ed.current["points"]["confirmed_signup"], original_points)
+        self.assertTrue(any("did not sign up" in w for w in ed.current["warnings"]))
+        edited = ed.result()
+        self.assertEqual(edited["manual_unsigned_overrides"], [("B", "n1", "10")])
+        player = next(p for r in edited["rosters"] for p in r["members"] if p["player_id"] == "B")
+        self.assertEqual((player["signup_status"], player["spec"]), ("unsigned", "Frost"))
+        self.assertEqual(edited["planning_rows"], original_rows)
+        reopened = RosterEditor(edited, ed.request)
+        self.assertIn(("B", "dps"), reopened.layout[party])
+        self.assertEqual(reopened.profile("B", party).spec, "frost")
+        reopened.move("5", bench, party, "B")
+        self.assertFalse(reopened.unsigned_assignments(reopened.layout))
+        self.assertFalse(reopened.result()["manual_unsigned_warnings"])
+        reopened.reset()
+        self.assertIn(("B", "dps"), reopened.layout[party])
+        ed.undo()
+        self.assertEqual(ed.layout, original)
+        self.assertFalse(ed.unsigned_assignments(ed.layout))
+
+    def test_unsigned_and_lockout_confirmations_are_independent(self):
+        from raid_editor_ui import move_with_confirmation
+
+        ed = self.make_editor(lockouts=True)
+        bench, party = ("n1", None, None), ("n1", "10", 1)
+        original = {k: list(v) for k, v in ed.layout.items()}
+        with mock.patch("raid_editor_ui.messagebox.askyesno", side_effect=[True, False]) as ask:
+            self.assertFalse(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(ed.layout, original)
+        self.assertFalse(ed.history)
+        with mock.patch("raid_editor_ui.messagebox.askyesno", side_effect=[True, True]) as ask:
+            self.assertTrue(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
+        self.assertEqual(ask.call_count, 2)
+        self.assertIn(("B", "dps"), ed.layout[party])
+        self.assertEqual(sum(p == "B" for members in ed.layout.values() for p, _ in members), 1)
+        ed.undo()
+        self.assertEqual(ed.layout, original)
+
+    def test_other_night_lockouts_and_automatic_updates(self):
+        from raid_editor import AssignmentConflict
+
+        ed = self.make_editor(lockouts=True)
+        tue = ("n1", None, None)
+        sun = ("n2", None, None)
+        self.assertEqual(
+            dict(ed.bench_groups("n1")),
+            {
+                "10-man only": ["X"],
+                "20-man only": ["B", "C"],
+                "Both raid sizes": ["Y"],
+                "Lockout conflict": ["A"],
+            },
+        )
+        self.assertIn("5", dict(ed.bench_groups("n2"))["20-man only"])
+        self.assertNotIn("5", dict(ed.bench_groups("n2"))["Both raid sizes"])
+        self.assertEqual(ed.bench_eligibility("C", "n1"), ({"20"}, {"10"}))
+        self.assertEqual(ed.bench_eligibility("X", "n1"), ({"10"}, {"20"}))
+        self.assertEqual(ed.bench_eligibility("A", "n1"), (set(), {"10"}))
+        self.assertIn("10-man", ed.bench_lockout_text("C", "n1"))
+        # An override can still be requested even though the player is
+        # categorized as 20-man only. Declining leaves the category intact.
+        with self.assertRaises(AssignmentConflict):
+            ed.move("C", tue, ("n1", "10", 1), "5")
+        self.assertIn("C", dict(ed.bench_groups("n1"))["20-man only"])
+        ed.move("C", tue, ("n1", "10", 1), "5", resolve_conflicts=True)
+        self.assertIn("C", dict(ed.bench_groups("n2"))["Lockout conflict"])
+        self.assertIn("5", dict(ed.bench_groups("n2"))["Both raid sizes"])
+        ed.undo()
+        self.assertIn("C", dict(ed.bench_groups("n1"))["20-man only"])
+        self.assertIn("5", dict(ed.bench_groups("n2"))["20-man only"])
+        ed.move("C", ("n2", "10", 0), sun)
+        self.assertIn("C", dict(ed.bench_groups("n1"))["Both raid sizes"])
+        ed.reset()
+        self.assertIn("C", dict(ed.bench_groups("n1"))["20-man only"])
+
+    def test_visual_locked_section_not_counted_as_available(self):
+        from types import SimpleNamespace
+
+        from raid_visual_editor_ui import VisualRosterEditorDialog
+
+        ed = self.make_editor(lockouts=True)
+        canvas = mock.Mock()
+        canvas.winfo_width.return_value = 1000
+        dialog = SimpleNamespace(
+            canvas=canvas,
+            editor=ed,
+            text=mock.Mock(),
+            card=mock.Mock(),
+            targets=[],
+            names=mock.Mock(measure=mock.Mock(return_value=120)),
+            details=None,
+        )
+        VisualRosterEditorDialog.paint_bench(dialog, "n1", 0)
+        labels = [call.args[2] for call in dialog.text.call_args_list]
+        self.assertIn("Bench · 4 available · 1 locked", labels)
+        self.assertIn("Lockout conflict · 1", labels)
+        self.assertEqual(
+            Counter(call.args[3] for call in dialog.card.call_args_list),
+            Counter(["A", "B", "C", "X", "Y"]),
+        )
+
+    def test_visual_bench_panels_and_drop_targets(self):
+        from types import SimpleNamespace
+
+        from raid_visual_editor_ui import VisualRosterEditorDialog, hit_target
+
+        ed = self.make_editor()
+        for width, row_count in ((1000, 1), (550, 2), (400, 2)):
+            with self.subTest(width=width):
+                canvas = mock.Mock()
+                canvas.winfo_width.return_value = width
+                dialog = SimpleNamespace(
+                    canvas=canvas,
+                    editor=ed,
+                    text=mock.Mock(),
+                    card=mock.Mock(),
+                    targets=[],
+                    names=mock.Mock(measure=mock.Mock(return_value=120)),
+                    details=None,
+                )
+                end = VisualRosterEditorDialog.paint_bench(dialog, "n1", 0)
+                panels = [box for box, node in dialog.targets]
+                self.assertEqual(len(panels), 3)
+                self.assertEqual(len(set(b[1] for b in panels)), row_count)
+                self.assertTrue(all(x2 - x1 == 194 and y2 - y1 == 85 for x1, y1, x2, y2 in panels))
+                self.assertLessEqual(max(b[3] for b in panels), end)
+                labels = [call.args[2] for call in dialog.text.call_args_list]
+                self.assertIn("10-man only · 1", labels)
+                self.assertIn("20-man only · 1", labels)
+                self.assertIn("Both raid sizes · 1", labels)
+                self.assertEqual(
+                    [call.args[3] for call in dialog.card.call_args_list],
+                    ["A", "B", "C"],
+                )
+                for x1, y1, _x2, _y2 in panels:
+                    self.assertEqual(
+                        hit_target(dialog.targets, x1 + 1, y1 + 1),
+                        (("n1", None, None), None),
+                    )
+
+    def test_visual_bench_hides_empty_sections_and_packs_individual_borders(self):
+        from types import SimpleNamespace
+
+        from raid_visual_editor_ui import VisualRosterEditorDialog, hit_target
+
+        def render(groups, width):
+            canvas = mock.Mock()
+            editor = mock.Mock()
+            editor.bench_groups.return_value = groups
+            dialog = SimpleNamespace(
+                canvas=canvas,
+                editor=editor,
+                text=mock.Mock(),
+                card=mock.Mock(),
+                targets=[],
+                names=mock.Mock(measure=mock.Mock(return_value=120)),
+                details=None,
+            )
+            end = VisualRosterEditorDialog.paint_bench(dialog, "n1", 0, width=width)
+            return dialog, end
+
+        groups = [
+            ("10-man only", ["A"]),
+            ("20-man only", []),
+            ("Both raid sizes", list("BCDEF")),
+        ]
+        dialog, end = render(groups, 600)
+        self.assertEqual(len(dialog.targets), 2)
+        self.assertEqual(
+            [call.args[2] for call in dialog.text.call_args_list],
+            ["Bench · 6 available", "10-man only · 1", "Both raid sizes · 5"],
+        )
+        first, second = [box for box, _ in dialog.targets]
+        self.assertEqual((first[2] - first[0], first[3] - first[1]), (194, 85))
+        self.assertEqual((second[2] - second[0], second[3] - second[1]), (554, 134))
+        self.assertGreater(second[1], first[3])
+        self.assertLessEqual(second[3], end)
+        self.assertEqual([call.args[3] for call in dialog.card.call_args_list], list("ABCDEF"))
+        dialog, _ = render([(label, []) for label, _ in groups], 600)
+        self.assertEqual(
+            [call.args[2] for call in dialog.text.call_args_list],
+            ["Bench · 0 available", "Drop player here"],
+        )
+        self.assertEqual(len(dialog.targets), 1)
+        box, node = dialog.targets[0]
+        self.assertEqual(node, (("n1", None, None), None))
+        self.assertEqual(hit_target(dialog.targets, box[0] + 1, box[1] + 1), node)
+        dialog.card.assert_not_called()
+
+
+class RunProgress(unittest.TestCase):
+    def test_worker_launch_and_finish_show_and_hide_progress(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.run_id = 0
+        with (
+            mock.patch("raid_gui.subprocess.Popen"),
+            mock.patch("raid_gui.threading.Thread"),
+        ):
+            RaidApp.launch_worker(app, {})
+        try:
+            app.progress.grid.assert_called_once_with()
+            app.progress.start.assert_called_once_with(12)
+            self.assertTrue(app.running)
+        finally:
+            RaidApp.finish(app)
+        app.progress.stop.assert_called_once_with()
+        app.progress.grid_remove.assert_called_once_with()
+        self.assertFalse(app.running)
+
+    def test_failed_worker_launch_never_shows_progress(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        with (
+            mock.patch("raid_gui.subprocess.Popen", side_effect=OSError("test")),
+            mock.patch("raid_gui.messagebox.showerror"),
+        ):
+            RaidApp.launch_worker(app, {})
+        app.progress.grid.assert_not_called()
+        app.progress.start.assert_not_called()
+        self.assertFalse(app.running)
+
+
+class PortablePaths(unittest.TestCase):
+    def test_config_path_prefers_organized_file_and_can_read_old_file(self):
+        from raid_paths import config_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "config.json"
+            old.write_text("old")
+            self.assertEqual(config_file("config.json", root), old)
+            new = root / "config" / "config.json"
+            new.parent.mkdir()
+            new.write_text("new")
+            self.assertEqual(config_file("config.json", root), new)
+            self.assertEqual(old.read_text(), "old")
+
+    def test_legacy_profile_copied_once_and_newer_data_preserved(self):
+        from raid_paths import migrate_local_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "player_profiles.json"
+            store = ProfileStore(old)
+            store.save()
+            original = old.read_bytes()
+            new = migrate_local_file(old.name, root)
+            self.assertEqual(new, root / "data" / old.name)
+            self.assertEqual(new.read_bytes(), original)
+            self.assertEqual(ProfileStore(new).data, store.data)
+            new.write_bytes(original + b" ")
+            self.assertEqual(migrate_local_file(old.name, root).read_bytes(), original + b" ")
+            self.assertEqual(old.read_bytes(), original)
+
+    def test_credential_migration_requires_dev_marker(self):
+        from raid_wcl import (
+            CREDENTIALS_FILE,
+            CREDENTIALS_TEST_MARKER,
+            load_local_credentials,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / CREDENTIALS_FILE
+            old.write_text(json.dumps(dict(client_id="example", client_secret="test")))
+            (root / CREDENTIALS_TEST_MARKER).touch()
+            self.assertEqual(load_local_credentials(root, {}), ("", "", ""))
+            self.assertFalse((root / "data").exists())
+            (root / "dev").mkdir()
+            (root / "dev" / CREDENTIALS_TEST_MARKER).touch()
+            self.assertEqual(load_local_credentials(root, {})[:2], ("example", "test"))
+            self.assertEqual((root / "data" / CREDENTIALS_FILE).read_bytes(), old.read_bytes())
+
+
+class WeeklyReset(unittest.TestCase):
+    def test_release_and_legacy_gui_config_start_blank(self):
+        from raid_gui import load_gui_config
+
+        self.assertEqual(config()["raid_helper"]["events"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = config()
+            legacy["raid_helper"]["events"] = ["old-event"]
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(legacy))
+            with mock.patch("raid_gui.ROOT", Path(tmp)):
+                loaded = load_gui_config()
+            self.assertEqual(loaded["raid_helper"]["events"], [])
+            self.assertEqual(loaded["weights"], legacy["weights"])
+            self.assertEqual(json.loads(path.read_text()), legacy)
+
+    def test_only_private_test_fixture_prefills_events(self):
+        from raid_gui import load_gui_config, startup_event_refs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = config()
+            cfg["raid_helper"]["events"] = ["legacy-event"]
+            (root / "config.json").write_text(json.dumps(cfg))
+            (root / "dev").mkdir()
+            fixture = root / "dev" / "dev_raid_events.json"
+            refs = ["test-" + str(n) for n in range(4)]
+            with mock.patch("raid_gui.ROOT", root):
+                self.assertEqual(startup_event_refs(), [])
+                self.assertEqual(load_gui_config()["raid_helper"]["events"], [])
+                fixture.write_text(json.dumps(refs))
+                self.assertEqual(startup_event_refs(), refs)
+                fixture.unlink()
+                self.assertEqual(startup_event_refs(), [])
+
+    def test_reset_clears_week_preserves_settings_and_profiles(self):
+        import queue
+
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.running = False
+        app.result = {"rosters": ["old"], "warnings": ["old"]}
+        app.roster_baseline = {"old": True}
+        app.last_successful_request = {"events": ["old"]}
+        app.pending_request = {"events": ["old"]}
+        app.wcl_week_signups = ({"planning_rows": ["old"]}, {"events": ["old"]})
+        app.wcl_loaded = {"planning_rows": ["old"]}
+        app.last_error = "old error"
+        app.started = 10
+        app.cancelled = True
+        app.run_id = 7
+        app.messages = queue.Queue()
+        app.messages.put((7, {"kind": "result"}))
+        app.recruits = [{"name": "temporary"}]
+        app.result_windows = {
+            name: mock.Mock() for name in ("players", "signup_warnings", "report", "comparison")
+        }
+        app.cfg = config()
+        before = json.dumps(app.cfg)
+        app.metrics = {k: mock.Mock() for k in ("raids", "filled", "placed", "both")}
+        for widget in (app.raid_tree, app.party_tree, app.effect_tree, app.player_tree):
+            widget.get_children.return_value = ["old"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "player_profiles.json"
+            store = ProfileStore(path)
+            store.observe(
+                [
+                    row("one", "tank", "warrior", "protection", n1_10="yes"),
+                    row("two", "dps", "mage", "fire", n1_10="yes"),
+                ],
+                "csv",
+                app.cfg["nights"],
+                app.cfg["raids"],
+            )
+            store.set_relationship("csv", "one", "two", "friend")
+            store.update(
+                "csv",
+                "one",
+                label="",
+                rank="",
+                notes="",
+                confirmed={},
+                low_priority=True,
+            )
+            saved = path.read_bytes()
+            app.profile_store = store
+            with mock.patch("raid_gui.messagebox.askyesno", return_value=True):
+                RaidApp.reset_raid_week(app)
+            self.assertIs(app.profile_store, store)
+            self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(store.relationship_pairs("csv")[0]["kind"], "friend")
+            self.assertEqual(store.low_priority_ids("csv"), ["one"])
+        self.assertEqual(json.dumps(app.cfg), before)
+        self.assertIsNone(app.result)
+        self.assertIsNone(app.last_successful_request)
+        self.assertIsNone(app.pending_request)
+        self.assertIsNone(app.wcl_week_signups)
+        self.assertIsNone(app.wcl_loaded)
+        for win in app.result_windows.values():
+            win.withdraw.assert_called_once()
+        self.assertEqual(app.last_error, "")
+        self.assertEqual(app.run_id, 8)
+        self.assertTrue(app.messages.empty())
+        self.assertEqual(app.recruits, [])
+        app.refresh_recruits.assert_called_once()
+        app.event_text.delete.assert_called_once_with("1.0", "end")
+        app.csv_path.set.assert_called_once_with("")
+        app.mode.set.assert_called_once_with("events")
+        for widget in (app.raid_tree, app.party_tree, app.effect_tree, app.player_tree):
+            widget.delete.assert_called_once_with("old")
+        for metric in app.metrics.values():
+            metric.set.assert_called_once_with("—")
+        app.warning_button.configure.assert_called_once_with(text="Signup warnings…")
+        app.refresh_roster_toolbar.assert_called_once()
+        app.update_result_buttons.assert_called_once()
+        app.signup_warning_text.insert.assert_called_once_with(
+            "1.0", "Build a raid schedule to review signup warnings."
+        )
+        app.report_text.insert.assert_called_once_with(
+            "1.0", "Build a raid schedule to generate the complete report."
+        )
+        app.party_buffs.insert.assert_called_once_with("1.0", "")
+        app.search.set.assert_called_once_with("")
+        app.filter.set.assert_called_once_with("All players")
+        app.timer.set.assert_called_once_with("00:00")
+        app.progress.configure.assert_called_once_with(value=0)
+        app.progress.grid_remove.assert_called_once_with()
+        app.edit_button.configure.assert_called_once_with(state="disabled")
+        app.discord_button.configure.assert_called_once_with(state="disabled")
+        app.update_calculate_button.assert_called_once()
+        self.assertIsNone(app.roster_baseline)
+        self.assertFalse(RaidApp.can_calculate(app))
+        self.assertFalse(hasattr(RaidApp, "can_explain"))
+        app.tabs.select.assert_called_once_with(app.setup)
+
+    def test_reset_running_or_declined_leaves_week_untouched(self):
+        from raid_gui import RaidApp
+
+        for running in (True, False):
+            app = mock.Mock()
+            app.running = running
+            app.result = {"old": True}
+            app.wcl_week_signups = ({"planning_rows": ["old"]}, {"events": ["old"]})
+            with mock.patch("raid_gui.messagebox.askyesno", return_value=False) as confirm:
+                RaidApp.reset_raid_week(app)
+            self.assertEqual(confirm.call_count, 0 if running else 1)
+            self.assertEqual(app.result, {"old": True})
+            self.assertEqual(
+                app.wcl_week_signups, ({"planning_rows": ["old"]}, {"events": ["old"]})
+            )
+            app.event_text.delete.assert_not_called()
+
+
+class SharedSolver(unittest.TestCase):
+    def test_worker_selection_and_platform_fallbacks(self):
+        import raid_solver_settings as settings
+
+        with mock.patch.object(settings, "available_cpu_count", return_value=4):
+            self.assertEqual(settings.solver_worker_count({}), 4)
+            self.assertEqual(settings.solver_worker_count({"num_workers": 0}), 4)
+            self.assertEqual(settings.solver_worker_count({"num_workers": 2}), 2)
+            self.assertEqual(settings.solver_worker_count({"num_workers": 32}), 4)
+        with mock.patch.object(settings, "available_cpu_count", return_value=64):
+            self.assertEqual(settings.solver_worker_count({}), 16)
+            self.assertEqual(settings.solver_worker_count({"num_workers": 24}), 24)
+        for invalid in (-1, True, "4", 2.5, None):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "num_workers"),
+            ):
+                settings.solver_worker_count({"num_workers": invalid})
+        with mock.patch.object(settings.os, "process_cpu_count", return_value=6, create=True):
+            self.assertEqual(settings.available_cpu_count(), 6)
+        with (
+            mock.patch.object(settings.os, "process_cpu_count", return_value=None, create=True),
+            mock.patch.object(
+                settings.os, "sched_getaffinity", return_value={0, 2, 4}, create=True
+            ),
+        ):
+            self.assertEqual(settings.available_cpu_count(), 3)
+        with (
+            mock.patch.object(settings.os, "process_cpu_count", None, create=True),
+            mock.patch.object(settings.os, "sched_getaffinity", side_effect=OSError, create=True),
+            mock.patch.object(settings.os, "cpu_count", return_value=None),
+        ):
+            self.assertEqual(settings.available_cpu_count(), 1)
+
+    def test_shared_passes_and_progress(self):
+        c = config()
+        c["solver"].update(num_workers=1, time_limit_seconds=5)
+        c["solver"]["early_stop"]["enabled"] = False
+        c["relationships"]["time_limit_seconds"] = 5
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 5
+        players = rb.players_from_rows(
+            [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)],
+            c["nights"],
+            c["raids"],
+        )
+        progress = []
+        pairs = [dict(a="0", b="1", kind="friend")]
+        result = rb.solve(
+            players,
+            c,
+            [],
+            [],
+            pairs,
+            on_progress=lambda **update: progress.append(update),
+        )
+        self.assertEqual([p["stage"] for p in progress], [1, 2, 3])
+        self.assertEqual(
+            [p["pass"] for p in result["solver_passes"]],
+            ["Raids", "Parties", "Relationships"],
+        )
+        self.assertTrue(all(p["workers"] == 1 for p in result["solver_passes"]))
+        self.assertEqual(len(result["slots"]["n1", "10"]), 9)
+        c["relationships"]["enabled"] = False
+        progress.clear()
+        result = rb.solve(
+            players,
+            c,
+            [],
+            [],
+            pairs,
+            on_progress=lambda **update: progress.append(update),
+        )
+        self.assertEqual([p["stage"] for p in progress], [1, 2])
+        self.assertEqual(len(result["solver_passes"]), 2)
+        self.assertNotIn("relationship_summary", result)
+
+
+class NativeRaidHelperPublishing(unittest.TestCase):
+    def setUp(self):
+        from raid_helper_publish import Publisher
+
+        self.eid = "123456789012345678"
+        self.channel = "123456789012345679"
+        self.ids = ["123456789012345680", "123456789012345681", "123456789012345682"]
+        players = [
+            dict(name="Paladin", wow_class="Paladin", wow_spec="Protection", role="tank"),
+            dict(name="Shaman", wow_class="Shaman", wow_spec="Restoration", role="healer"),
+            dict(name="Mage", wow_class="Mage", wow_spec="Fire", role="dps"),
+        ]
+        self.draft = dict(
+            source_event=dict(event_id=self.eid, channel_id=self.channel),
+            groups=[
+                dict(
+                    position=1,
+                    name="Group 1",
+                    slots=[
+                        dict(p, discord_user_id=uid, slot_number=i + 1)
+                        for i, (uid, p) in enumerate(zip(self.ids, players))
+                    ],
+                )
+            ],
+        )
+        self.event = dict(
+            id=self.eid,
+            channelId=self.channel,
+            signUps=[
+                dict(userId=uid, className="Signed", specName=spec)
+                for uid, spec in zip(self.ids, ("Protection1", "Restoration1", "Fire"))
+            ],
+        )
+        self.comp = dict(
+            id=self.eid,
+            groupCount=1,
+            slotCount=5,
+            groups=[dict(position=1, name="Group 1")],
+            slots=[],
+            classes=[
+                dict(
+                    name="Tank",
+                    specs=[dict(name="Protection"), dict(name="Protection1")],
+                ),
+                dict(
+                    name="Healer",
+                    specs=[dict(name="Restoration"), dict(name="Restoration1")],
+                ),
+                dict(name="Ranged", specs=[dict(name="Fire")]),
+            ],
+        )
+        self.calls = []
+        self.strip_ids = False
+        self.publisher = Publisher(self.request)
+
+    def request(self, method, path, body=None, key=None):
+        import copy
+
+        self.calls.append((method, path, copy.deepcopy(body), key))
+        if method == "GET":
+            return copy.deepcopy(self.event if path.startswith("events/") else self.comp)
+        if method == "PATCH":
+            self.comp.update(copy.deepcopy(body))
+            if self.strip_ids:
+                for s in self.comp["slots"]:
+                    s.pop("userId", None)
+            return copy.deepcopy(self.comp)
+        if method == "POST":
+            return {"ok": True}
+        self.fail("Unexpected method")
+
+    def test_transport_preserves_safe_api_failure_messages(self):
+        from raid_helper_publish import PublishError, transport
+
+        for raw, expected in (
+            (
+                b'{"error":"Premium required TEST_SECRET"}',
+                "Raid-Helper reported failure",
+            ),
+            (b'{"success":false}', "Raid-Helper reported failure"),
+            (b"x" * 4_000_001, "Raid-Helper response too large"),
+            (
+                b"invalid JSON TEST_SECRET",
+                "request failed or returned an unreadable response",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                opener = mock.MagicMock()
+                opener.open.return_value.__enter__.return_value.read.return_value = raw
+                with mock.patch("raid_helper_publish.build_opener", return_value=opener):
+                    with self.assertRaisesRegex(PublishError, expected) as exc:
+                        transport("POST", f"comps/{self.eid}/announcements", {}, "TEST_SECRET")
+                self.assertNotIn("TEST_SECRET", str(exc.exception))
+                opener.open.assert_called_once()
+
+    def test_transport_http_and_timeout_errors_remain_sanitized(self):
+        from urllib.error import HTTPError
+
+        from raid_helper_publish import PublishError, transport
+
+        for error, expected in (
+            (
+                HTTPError("https://raid-helper.xyz", 403, "TEST_SECRET", {}, None),
+                "HTTP 403",
+            ),
+            (
+                TimeoutError("TEST_SECRET"),
+                "request failed or returned an unreadable response",
+            ),
+        ):
+            with self.subTest(error=type(error).__name__):
+                opener = mock.MagicMock()
+                opener.open.side_effect = error
+                with mock.patch("raid_helper_publish.build_opener", return_value=opener):
+                    with self.assertRaisesRegex(PublishError, expected) as exc:
+                        transport("POST", f"comps/{self.eid}/announcements", {}, "TEST_SECRET")
+                self.assertNotIn("TEST_SECRET", str(exc.exception))
+                opener.open.assert_called_once()
+
+    def test_native_template_and_separate_verified_publication(self):
+        from raid_helper_publish import confirmation_text
+
+        checked = self.publisher.inspect(self.draft)
+        self.assertFalse(checked["matched"])
+        self.assertEqual(
+            [s["specName"] for s in checked["payload"]["slots"]],
+            ["Protection1", "Restoration1", "Fire"],
+        )
+        synced = self.publisher.synchronize(self.draft, checked, "TEST_API_KEY")
+        self.assertTrue(synced["matched"])
+        self.assertFalse(any(c[0] == "POST" for c in self.calls))
+        self.comp["slots"][0]["isConfirmed"] = "confirmed"
+        self.comp["slots"][1]["isConfirmed"] = "cancelled"
+        checked = self.publisher.inspect(self.draft)
+        self.assertIn("1 confirmed", confirmation_text(checked))
+        self.assertIn("1 cancelled", confirmation_text(checked))
+        self.publisher.publish(self.draft, self.channel, "TEST_API_KEY")
+        self.assertEqual(
+            self.calls[-1],
+            (
+                "POST",
+                f"comps/{self.eid}/announcements",
+                {
+                    "channelId": self.channel,
+                    "description": "Please confirm or cancel your attendance using the buttons below.",
+                    "mentions": "signed",
+                    "confirmation": "updatingAndConfirming",
+                },
+                "TEST_API_KEY",
+            ),
+        )
+        self.assertTrue(all(c[3] is None for c in self.calls if c[0] == "GET"))
+
+    def test_identity_write_failure_blocks_post(self):
+        from raid_helper_publish import PublishError
+
+        self.strip_ids = True
+        with self.assertRaisesRegex(PublishError, "NO announcement"):
+            self.publisher.synchronize(self.draft, self.publisher.inspect(self.draft), "key")
+        with self.assertRaisesRegex(PublishError, "No announcement"):
+            self.publisher.publish(self.draft, self.channel, "key")
+        self.assertFalse(any(c[0] == "POST" for c in self.calls))
+
+    def test_missing_id_and_stale_signups_block_writes(self):
+        from raid_helper_publish import PublishError
+
+        self.event["signUps"][0]["className"] = "Absence"
+        with self.assertRaisesRegex(PublishError, "no longer"):
+            self.publisher.inspect(self.draft)
+        self.event["signUps"][0]["className"] = "Signed"
+        self.draft["groups"][0]["slots"][0]["discord_user_id"] = None
+        with self.assertRaises(PublishError):
+            self.publisher.inspect(self.draft)
+        self.assertTrue(all(c[0] == "GET" for c in self.calls))
+
+    def test_concurrent_edit_and_wrong_destination_block(self):
+        from raid_helper_publish import PublishError
+
+        checked = self.publisher.inspect(self.draft)
+        self.comp["title"] = "Changed by another officer"
+        with self.assertRaisesRegex(PublishError, "changed since"):
+            self.publisher.synchronize(self.draft, checked, "key")
+        with self.assertRaises(PublishError):
+            self.publisher.publish(self.draft, "invalid", "key")
+        self.assertTrue(all(c[0] == "GET" for c in self.calls))
+
+    def test_publish_rechecks_live_identity_and_never_uses_names(self):
+        from raid_helper_publish import PublishError
+
+        self.publisher.synchronize(self.draft, self.publisher.inspect(self.draft), "key")
+        self.comp["slots"][0]["userId"] = "123456789012345999"
+        with self.assertRaisesRegex(PublishError, "does not exactly match"):
+            self.publisher.publish(self.draft, self.channel, "key")
+        self.assertFalse(any(c[0] == "POST" for c in self.calls))
+
+
+class AttendanceHistory(unittest.TestCase):
+    ids = [str(123456789012345670 + i) for i in range(4)]
+
+    def schedule(self, tuesday="2026-12-22", sunday="2026-12-27"):
+        a, b, c, d = self.ids
+        players = [
+            dict(
+                player_id=uid,
+                name=uid,
+                signups=[
+                    dict(night_key="n1", raid_type="10", status="available"),
+                    dict(night_key="n2", raid_type="20", status="bench"),
+                ],
+            )
+            for uid in [a, b, c, d, "gui-extra-test", "unknown-name"]
+        ]
+        rows = [dict(player=uid, profile_id_stable="yes") for uid in self.ids]
+        rows += [
+            dict(player="gui-extra-test", hypothetical="yes", profile_id_stable="yes"),
+            dict(player="unknown-name", profile_id_stable="no"),
+        ]
+        roster = dict(
+            night_key="n1",
+            raid_type="10",
+            run=1,
+            name="Barrow Deeps",
+            size=10,
+            cancelled=False,
+            members=[
+                dict(player_id=a),
+                dict(player_id=b),
+                dict(player_id="gui-extra-test"),
+                dict(player_id="unknown-name"),
+            ],
+        )
+        return dict(
+            profile_source="raid-helper",
+            players=players,
+            planning_rows=rows,
+            event_sources={
+                "n1_10": dict(event_id="1", date=tuesday),
+                "n2_20": dict(event_id="2", date=sunday),
+            },
+            rosters=[
+                roster,
+                dict(roster, run=2, members=[dict(player_id=c)]),
+                dict(
+                    roster,
+                    night_key="n2",
+                    raid_type="20",
+                    name="Hyjal",
+                    size=20,
+                    members=[dict(player_id=a), dict(player_id=c)],
+                ),
+            ],
+        )
+
+    def test_attendance_view_hides_cancelled_raids_and_distinguishes_bench(self):
+        from raid_attendance import export_snapshot
+        from raid_attendance_view import visible_weeks, week_raids
+
+        a, b, c, d = self.ids
+        result = self.schedule()
+        result["rosters"][0]["members"][0].update(
+            name="Character A", cls="Mage", role="dps", spec="Fire"
+        )
+        result["rosters"][0]["groups"] = [{"number": 1, "members": result["rosters"][0]["members"]}]
+        result["rosters"].append(dict(result["rosters"][0], run=3, cancelled=True, members=[]))
+        result["rosters"].append(
+            dict(result["rosters"][0], run=4, incomplete=True, cancelled=True, members=[])
+        )
+        week, snapshot = export_snapshot(result)
+        history = {"weeks": {week: snapshot}}
+        self.assertEqual(visible_weeks(history), [week])
+        raids = week_raids(history, week)
+        self.assertEqual(len(raids), 3)
+        first, second, hyjal = raids
+        self.assertEqual(first["members"][0]["party"], 1)
+        self.assertIn("Character A", [m["name"] for m in first["members"]])
+        self.assertEqual(first["untracked_count"], 2)
+        self.assertEqual(first["rostered_count"], 4)
+        self.assertEqual([p["name"] for p in first["bench"]], [d])
+        self.assertEqual([p["name"] for p in second["bench"]], [d])
+        self.assertEqual([p["name"] for p in first["elsewhere"]], [c])
+        self.assertEqual([p["name"] for p in second["elsewhere"]], [a, b])
+        self.assertEqual([p["name"] for p in hyjal["bench"]], [b, d])
+        # Older snapshots have no saved party metadata, but remain readable.
+        for r in snapshot["raids"]:
+            r.pop("roster_details")
+        self.assertTrue(all(m["party"] is None for m in week_raids(history, week)[0]["members"]))
+        for r in snapshot["raids"]:
+            r["cancelled"] = True
+        self.assertEqual(visible_weeks(history), [])
+        self.assertEqual(week_raids(history, week), [])
+
+    def test_attendance_view_lockout_on_other_night_is_not_bench(self):
+        from raid_attendance import export_snapshot
+        from raid_attendance_view import week_raids
+
+        _a, _b, c, d = self.ids
+        result = self.schedule()
+        result["event_sources"]["n2_10"] = result["event_sources"]["n2_20"]
+        result["players"][3]["signups"].append(
+            {"night_key": "n2", "raid_type": "10", "status": "available"}
+        )
+        result["rosters"].append(
+            dict(result["rosters"][0], night_key="n2", members=[dict(player_id=d)])
+        )
+        week, snapshot = export_snapshot(result)
+        raids = week_raids({"weeks": {week: snapshot}}, week)
+        first = raids[0]
+        self.assertEqual(first["bench"], [])
+        self.assertEqual({p["name"] for p in first["elsewhere"]}, {c, d})
+        self.assertTrue(any("2026-12-27" in p["assignment"] for p in first["elsewhere"]))
+
+    def test_attendance_dialog_navigates_and_refreshes_exported_weeks(self):
+        import tkinter as tk
+
+        from raid_attendance import record_export
+        from raid_attendance_ui import AttendanceDialog
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No graphical display: {exc}")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "attendance_history.json"
+                earliest = self.schedule()
+                latest = self.schedule("2026-12-29", "2027-01-03")
+                record_export(earliest, path)
+                record_export(latest, path)
+                with mock.patch("raid_attendance.ATTENDANCE_PATH", path):
+                    original = path.read_bytes()
+                    dialog = AttendanceDialog(mock.Mock(root=root))
+                    root.update()
+                    self.assertEqual(dialog.weeks, ["2026-12-29", "2026-12-22"])
+                    self.assertEqual(len(dialog.raids.get_children()), 2)
+                    self.assertEqual(len(dialog.items), 3)
+                    self.assertIn("Barrow Deeps", dialog.detail.get())
+                    self.assertEqual(path.read_bytes(), original)
+                    dialog.previous.invoke()
+                    self.assertEqual(dialog.week_box.current(), 1)
+                    dialog.next.invoke()
+                    self.assertEqual(dialog.week_box.current(), 0)
+                    for r in latest["rosters"]:
+                        r.update(cancelled=True, members=[])
+                    record_export(latest, path)
+                    updated = path.read_bytes()
+                    dialog.refresh()
+                    self.assertEqual(dialog.weeks, ["2026-12-22"])
+                    self.assertEqual(len(dialog.items), 3)
+                    self.assertEqual(path.read_bytes(), updated)
+                    dialog.window.destroy()
+        finally:
+            root.destroy()
+
+    def test_week_reexport_replaces_rosters_and_preserves_other_weeks(self):
+        from raid_attendance import record_export
+
+        a, b, c, d = self.ids
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attendance_history.json"
+            result = self.schedule()
+            self.assertEqual(record_export(result, path), ("2026-12-22", "recorded"))
+            initial = path.read_bytes()
+            self.assertEqual(record_export(result, path), ("2026-12-22", "unchanged"))
+            self.assertEqual(path.read_bytes(), initial)
+            week = json.loads(initial)["weeks"]["2026-12-22"]
+            self.assertEqual(set(week["players"]), set(self.ids))
+            self.assertEqual(week["players"][d]["signups"][0]["status"], "available")
+            self.assertEqual(week["raids"][0]["attendee_ids"], [a, b])
+            self.assertEqual(week["raids"][0]["untracked_count"], 2)
+            self.assertEqual(week["raids"][1]["attendee_ids"], [c])
+            self.assertEqual(week["raids"][2]["attendee_ids"], [a, c])
+            self.assertEqual(
+                record_export(self.schedule("2026-12-29", "2027-01-03"), path),
+                ("2026-12-29", "recorded"),
+            )
+            later = json.loads(path.read_bytes())["weeks"]["2026-12-29"]
+            # Replace one player and remove a previously exported extra raid.
+            # The newest edited schedule, not the number of export clicks, counts.
+            result["rosters"][0]["members"] = [dict(player_id=a), dict(player_id=d)]
+            result["rosters"].pop(1)
+            result["rosters"][1].update(
+                cancelled=True,
+                incomplete=True,
+                members=[],
+                draft_members=[dict(player_id=c)],
+            )
+            self.assertEqual(record_export(result, path), ("2026-12-22", "updated"))
+            saved = json.loads(path.read_bytes())["weeks"]
+            self.assertEqual(saved["2026-12-29"], later)
+            revised = saved["2026-12-22"]
+            self.assertEqual(len(revised["raids"]), 2)
+            self.assertEqual(revised["raids"][0]["attendee_ids"], [a, d])
+            self.assertEqual(revised["raids"][1]["attendee_ids"], [])
+            self.assertTrue(revised["raids"][1]["cancelled"])
+            self.assertIn(b, revised["players"])  # unchanged signup history for bench rotation
+            self.assertFalse(any(b in r["attendee_ids"] for r in revised["raids"]))
+
+    def test_invalid_or_demo_exports_do_not_overwrite_history(self):
+        from raid_attendance import record_export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attendance_history.json"
+            result = self.schedule()
+            self.assertIsNone(record_export(dict(result, profile_source="demo"), path))
+            self.assertFalse(path.exists())
+            with self.assertRaisesRegex(ValueError, "multiple lockout weeks"):
+                record_export(self.schedule(sunday="2027-01-03"), path)
+            self.assertFalse(path.exists())
+            with self.assertRaisesRegex(ValueError, "no dated"):
+                record_export(dict(result, event_sources={}), path)
+            record_export(result, path)
+            original = path.read_bytes()
+            result["rosters"][1]["members"] = result["rosters"][0]["members"]
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                record_export(result, path)
+            self.assertEqual(path.read_bytes(), original)
+            path.write_text("broken")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                record_export(self.schedule(), path)
+            self.assertEqual(path.read_text(), "broken")
+
+    def test_rotation_streaks_reset_independently_and_exclude_current_week(self):
+        from raid_attendance import export_snapshot, rotation_credits
+
+        _a, b, _c, d = self.ids
+        week, snap = export_snapshot(self.schedule())
+        history = {"weeks": {week: snap}}
+        self.assertEqual(rotation_credits(history, week, ("10", "20")), {})
+        expected = {b: {"20": 1, "both": 1}, d: {"10": 1, "20": 1, "both": 1}}
+        self.assertEqual(rotation_credits(history, "2026-12-29", ("10", "20")), expected)
+        for week in ("2026-12-29", "2027-01-05", "2027-01-12"):
+            history["weeks"][week] = snap
+        credits = rotation_credits(history, "2027-01-19", ("10", "20"))
+        self.assertEqual(credits[d], {"10": 3, "20": 3, "both": 3})
+        self.assertEqual(credits[b], {"20": 3, "both": 3})
+        revised = self.schedule("2027-01-19", "2027-01-24")
+        revised["rosters"][0]["members"] = [dict(player_id=d)]
+        revised["rosters"][2]["cancelled"] = True
+        week, latest = export_snapshot(revised)
+        history["weeks"][week] = latest
+        credits = rotation_credits(history, "2027-01-26", ("10", "20"))
+        self.assertEqual(credits[d], {"20": 3, "both": 3})
+        # Full participation clears both individual and combined streaks.
+        revised = self.schedule("2027-01-26", "2027-01-31")
+        revised["rosters"][0]["members"] = [dict(player_id=d)]
+        revised["rosters"][2]["members"] = [dict(player_id=d)]
+        week, latest = export_snapshot(revised)
+        history["weeks"][week] = latest
+        self.assertNotIn(d, rotation_credits(history, "2027-02-02", ("10", "20")))
+
+    def test_rotation_ineligible_and_same_night(self):
+        from raid_attendance import export_snapshot, rotation_awards, rotation_credits
+
+        _a, _b, _c, d = self.ids
+        result = self.schedule()
+        result["players"][3]["signups"][0]["status"] = "late"
+        week, snap = export_snapshot(result)
+        self.assertEqual(
+            rotation_credits({"weeks": {week: snap}}, "2026-12-29", ("10", "20"))[d],
+            {"20": 1},
+        )
+        snap["players"][d]["signups"][0]["status"] = "available"
+        snap["players"][d]["signups"][1]["night_key"] = "n1"
+        snap["raids"][2]["night_key"] = "n1"
+        self.assertEqual(
+            rotation_credits({"weeks": {week: snap}}, "2026-12-29", ("10", "20"))[d],
+            {"10": 1, "20": 1},
+        )
+        weights = {
+            "bench_rotation_10": 15,
+            "bench_rotation_20": 20,
+            "bench_rotation_both": 25,
+        }
+        credits = {"10": 2, "20": 1, "both": 1}
+        self.assertEqual(
+            list(rotation_awards(credits, weights, {"10"}, ("10", "20")).values()),
+            [30, 0, 0],
+        )
+        self.assertEqual(
+            list(rotation_awards(credits, weights, {"10", "20"}, ("10", "20")).values()),
+            [30, 20, 25],
+        )
+        self.assertEqual(
+            sum(
+                rotation_awards(
+                    credits, dict.fromkeys(weights, 0), {"10", "20"}, ("10", "20")
+                ).values()
+            ),
+            0,
+        )
+
+    def test_rotation_uses_verified_id_and_latest_historical_export(self):
+        from raid_attendance import load_rotation_credits, record_export
+
+        _a, _b, _c, d = self.ids
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attendance_history.json"
+            result = self.schedule()
+            record_export(result, path)
+            target = self.schedule("2026-12-29", "2027-01-03")
+            with mock.patch("raid_attendance.ATTENDANCE_PATH", path):
+
+                def load():
+                    return load_rotation_credits(
+                        target["planning_rows"],
+                        "raid-helper",
+                        target["event_sources"],
+                        config(),
+                    )
+
+                credits, warning = load()
+                self.assertIsNone(warning)
+                self.assertEqual(credits[d], {"10": 1, "20": 1, "both": 1})
+                result["rosters"][0]["members"] = [dict(player_id=d)]
+                record_export(result, path)
+                self.assertEqual(load()[0][d], {"20": 1, "both": 1})
+                record_export(target, path)
+                self.assertEqual(load()[0][d], {"20": 1, "both": 1})
+                path.write_text("corrupt")
+                credits, warning = load()
+                self.assertEqual(credits, {})
+                self.assertIn("disabled", warning)
+
+    def test_rotation_solver_and_manual_score_agree(self):
+        c = config()
+        c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ]
+        roles += [("dps", "mage", "fire")] * 7
+        rows = [row(i, r, cl, sp, n1_10="yes") for i, (r, cl, sp) in enumerate(roles)]
+        credits = {"10": {"10": 2, "20": 1, "both": 1}}
+        players = rb.players_from_rows(rows, c["nights"], c["raids"], rotation_credits=credits)
+        result = rb.solve(players, c, [], [])
+        self.assertIn("10", {p.name for p, _ in result["slots"]["n1", "10"]})
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=rows,
+                planning_rotation_credits=credits,
+                planning_buffs={"buffs": [], "group_buffs": []},
+            ),
+            dict(config=c),
+        )
+        self.assertEqual(editor.current["points"]["bench_rotation_10"], 80)
+        self.assertEqual(editor.current["points"]["bench_rotation_20"], 0)
+        self.assertEqual(editor.current["points"]["bench_rotation_both"], 0)
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+
+    def test_rotation_toggle_disables_history_and_all_scoring_paths(self):
+        from raid_attendance import load_rotation_credits
+        from raid_reporting import readable_report
+
+        c = config()
+        c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
+        c["raids"]["20"] = dict(c["raids"]["10"], name="Test second raid type")
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ]
+        roles += [("dps", "mage", "fire")] * 6
+        rows = [row(i, r, cl, sp, n1_10="yes", n2_20="yes") for i, (r, cl, sp) in enumerate(roles)]
+        credits = {"4": {"10": 2, "20": 1, "both": 3}}
+        players = rb.players_from_rows(rows, c["nights"], c["raids"], rotation_credits=credits)
+        enabled = rb.solve(players, c, [], [])
+        original_weights = dict(c["weights"])
+        c["bench_rotation_enabled"] = False
+        with mock.patch("raid_attendance.read_history", side_effect=AssertionError("History read")):
+            self.assertEqual(
+                load_rotation_credits([], "raid-helper", self.schedule()["event_sources"], c),
+                ({}, None),
+            )
+        result = rb.solve(players, c, [], [])
+        expected = sum(original_weights["bench_rotation_" + t] * v for t, v in credits["4"].items())
+        self.assertEqual(
+            enabled["solver_stats"]["score"] - result["solver_stats"]["score"], expected
+        )
+        self.assertEqual(c["weights"], original_weights)
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        self.assertFalse(output["scoring_context"]["bench_rotation_enabled"])
+        self.assertTrue(all(sum(p["rotation_points"].values()) == 0 for p in output["players"]))
+        self.assertIn("Disabled for this run.", readable_report(output))
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=rows,
+                planning_rotation_credits=credits,
+                planning_buffs={"buffs": [], "group_buffs": []},
+            ),
+            dict(config=c),
+        )
+        for key in ("bench_rotation_10", "bench_rotation_20", "bench_rotation_both"):
+            self.assertEqual(editor.current["points"][key], 0)
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+        self.assertEqual(
+            editor.current["points"]["everyone_placed"], 10 * original_weights["everyone_placed"]
+        )
+        self.assertEqual(
+            editor.current["points"]["both_raids"], 10 * original_weights["both_raids"]
+        )
+        c["bench_rotation_enabled"] = True
+        self.assertEqual(
+            rb.solve(players, c, [], [])["solver_stats"]["score"], enabled["solver_stats"]["score"]
+        )
+
+    def test_combined_rotation_bonus_awarded_only_for_both_raids(self):
+        c = config()
+        c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
+        roles = [("tank", "warrior", "protection"), ("tank", "druid", "feral")]
+        roles += [("healer", "priest", "holy")] * 4
+        roles += [("dps", "mage", "fire")] * 14
+        rows = [row(i, r, cl, sp, n1_10="yes", n2_20="yes") for i, (r, cl, sp) in enumerate(roles)]
+        credits = {"19": {"both": 3}}
+        players = rb.players_from_rows(rows, c["nights"], c["raids"], rotation_credits=credits)
+        result = rb.solve(players, c, [], [])
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        player = next(p for p in output["players"] if p["player_id"] == "19")
+        self.assertTrue(player["both"])
+        self.assertEqual(player["rotation_points"]["bench_rotation_both"], 120)
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=rows,
+                planning_rotation_credits=credits,
+                planning_buffs={"buffs": [], "group_buffs": []},
+            ),
+            dict(config=c),
+        )
+        self.assertEqual(editor.current["points"]["bench_rotation_both"], 120)
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+
+    def test_discord_export_button_records_current_snapshot_and_handles_cancellations(
+        self,
+    ):
+        from raid_gui import RaidApp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attendance_history.json"
+            app = mock.Mock()
+            app.running = False
+            app.result = self.schedule()
+            app.raid_tree.selection.return_value = ("0",)
+            with (
+                mock.patch("raid_attendance.ATTENDANCE_PATH", path),
+                mock.patch("raid_discord_ui.DiscordExportDialog") as dialog,
+                mock.patch("raid_gui.messagebox.showinfo") as info,
+            ):
+                RaidApp.open_discord_export(app)
+                dialog.assert_called_once_with(app, 0)
+                self.assertTrue(path.exists())
+                for r in app.result["rosters"]:
+                    r.update(cancelled=True, members=[])
+                RaidApp.open_discord_export(app)
+                dialog.assert_called_once()
+                info.assert_called_once()
+                snapshot = json.loads(path.read_bytes())["weeks"]["2026-12-22"]
+                self.assertFalse(any(r["attendee_ids"] for r in snapshot["raids"]))
+                app.running = True
+                app.result = self.schedule()
+                RaidApp.open_discord_export(app)
+                self.assertEqual(json.loads(path.read_bytes())["weeks"]["2026-12-22"], snapshot)
+
+
+class DiscordAndDiagnosis(unittest.TestCase):
+    def test_discord_export_and_png(self):
+        from PIL import Image
+        from raid_discord import (
+            discord_ids,
+            messages,
+            render_roster_image,
+            roster_image,
+            units,
+        )
+
+        ids = [str(123456789012345670 + i) for i in range(20)]
+        members = [
+            dict(
+                player_id=uid,
+                name=("Alt @everyone <@123> " if i == 0 else "Long player name " * 4) + str(i),
+                cls="Mage",
+                spec="Fire",
+                role="dps",
+                offspec=False,
+            )
+            for i, uid in enumerate(ids)
+        ]
+        groups = [dict(number=i + 1, members=members[i * 5 : i * 5 + 5]) for i in range(4)]
+        raid = dict(
+            cancelled=False,
+            night="Tuesday",
+            name="Hyjal Summit (20)",
+            size=20,
+            members=members,
+            groups=groups,
+            roles={"dps": 20},
+        )
+        rows = [dict(player=uid, profile_id_stable="yes") for uid in ids]
+        rows[1]["profile_id_stable"] = "no"
+        rows[2]["hypothetical"] = "yes"
+        result = dict(profile_source="raid-helper", planning_rows=rows)
+        parts = messages(result, raid)
+        self.assertTrue(all(units(p) <= 2000 for p in parts))
+        joined = "\n".join(parts)
+        self.assertIn("<@" + ids[0] + ">", joined)
+        self.assertNotIn("<@" + ids[1] + ">", joined)
+        self.assertNotIn("<@" + ids[2] + ">", joined)
+        self.assertNotIn("@everyone", joined)
+        self.assertNotIn("<@123>", joined)
+        self.assertEqual(joined.count("<@"), 18)
+        self.assertEqual(
+            parts,
+            [" ".join(f"<@{uid}>" for i, uid in enumerate(ids) if i not in (1, 2))],
+        )
+        self.assertEqual(messages(dict(profile_source="raid-helper", planning_rows=[]), raid), [""])
+        self.assertEqual(discord_ids(dict(profile_source="csv", planning_rows=rows)), {})
+        self.assertEqual(
+            discord_ids(
+                dict(
+                    profile_source="csv",
+                    planning_rows=[dict(player="abc", discord_id=ids[0])],
+                )
+            ),
+            {"abc": ids[0]},
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "image.png"
+            roster_image(raid, path, "Dec 22–28")
+            with Image.open(path) as im:
+                self.assertEqual(im.format, "PNG")
+                self.assertGreater(im.height, 600)
+                full = render_roster_image(raid, "Dec 22–28")
+                self.assertEqual(im.size, full.size)
+                self.assertEqual(im.tobytes(), full.tobytes())
+        import io
+        import struct
+
+        from raid_image_clipboard import dib_bytes, png_bytes
+
+        dib = dib_bytes(full)
+        self.assertEqual(struct.unpack_from("<ii", dib, 4), full.size)
+        with Image.open(io.BytesIO(png_bytes(full))) as copied:
+            self.assertEqual(copied.tobytes(), full.tobytes())
+
+    def test_discord_ping_chunks_are_only_unique_rostered_mentions(self):
+        from raid_discord import messages, units
+
+        ids = [str(123456789012345670 + i) for i in range(120)]
+        result = dict(
+            profile_source="raid-helper",
+            planning_rows=[dict(player=uid, profile_id_stable="yes") for uid in ids],
+        )
+        raid = dict(
+            cancelled=False,
+            members=[dict(player_id=uid) for uid in ids[:-1]] + [dict(player_id=ids[0])],
+        )
+        parts = messages(result, raid)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(units(part) <= 2000 for part in parts))
+        self.assertEqual(" ".join(parts).split(), [f"<@{uid}>" for uid in ids[:-1]])
+
+    def test_copy_image_uses_full_resolution_and_reports_errors(self):
+        from PIL import Image
+        from raid_discord_ui import DiscordExportDialog
+
+        dialog = mock.Mock()
+        dialog.full_image = Image.new("RGB", (1220, 876))
+        dialog.window.winfo_id.return_value = 44
+        with mock.patch("raid_discord_ui.copy_image") as copied:
+            DiscordExportDialog.copy_raid_image(dialog)
+        copied.assert_called_once_with(dialog.full_image, 44)
+        dialog.status.set.assert_called_once()
+        dialog.status.reset_mock()
+        with (
+            mock.patch("raid_discord_ui.copy_image", side_effect=OSError("busy")),
+            mock.patch("raid_discord_ui.messagebox.showerror") as error,
+        ):
+            DiscordExportDialog.copy_raid_image(dialog)
+        error.assert_called_once()
+        dialog.status.set.assert_not_called()
+
+    def test_visual_board_hit_testing_and_validated_swap(self):
+        from raid_visual_editor_ui import VisualRosterEditorDialog, hit_target
+
+        c = config()
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+        members = [dict(player_id=str(i), role=r) for i, (r, _, _) in enumerate(roles)]
+        roster = dict(
+            night_key="n1",
+            raid_type="10",
+            run=1,
+            size=10,
+            cancelled=False,
+            groups=[
+                dict(number=1, members=members[:5]),
+                dict(number=2, members=members[5:]),
+            ],
+        )
+        editor = RosterEditor(
+            dict(rosters=[roster], planning_rows=rows), dict(config=c, cross_role=True)
+        )
+        a = ("n1", "10", 0)
+        b = ("n1", "10", 1)
+        src = (a, "4")
+        dest = (b, "5")
+        boxes = [((0, 0, 100, 100), (b, None)), ((10, 10, 70, 40), dest)]
+        self.assertEqual(hit_target(boxes, 20, 20), dest)
+        self.assertEqual(hit_target(boxes, 80, 80), (b, None))
+        self.assertIsNone(hit_target(boxes, 110, 110))
+        dialog = mock.Mock()
+        dialog.editor = editor
+        VisualRosterEditorDialog.do_move(dialog, src, dest)
+        self.assertIn(("4", "dps"), editor.layout[b])
+        self.assertIn(("5", "dps"), editor.layout[a])
+        self.assertEqual(dialog.node, (b, "4"))
+        before = editor.layout.copy()
+        VisualRosterEditorDialog.do_move(dialog, (b, "4"), (a, None))
+        self.assertEqual(editor.layout, before)
+        self.assertIn("Party is full", dialog.status.set.call_args.args[0])
+
+
+class AdditionalRaidRecruitment(unittest.TestCase):
+    SMALL = [
+        ("tank", "warrior", "protection"),
+        ("tank", "druid", "feral"),
+        ("healer", "priest", "holy"),
+        ("healer", "shaman", "restoration"),
+    ] + [("dps", "mage", "fire")] * 6
+    LARGE = (
+        SMALL[:4]
+        + [("healer", "druid", "restoration"), ("healer", "paladin", "holy")]
+        + [("dps", "rogue", "combat")] * 14
+    )
+
+    def make_players(self, c, events):
+        rows = []
+        rosters = []
+        for night, raid_type, roles, scheduled in events:
+            members = []
+            for role, cls, spec in roles:
+                i = len(rows)
+                rows.append(row(i, role, cls, spec, **{f"{night}_{raid_type}": "yes"}))
+                members.append(dict(player_id=str(i), role=role))
+            if scheduled:
+                rosters.append(
+                    dict(
+                        cancelled=False,
+                        night_key=night,
+                        raid_type=raid_type,
+                        run=1,
+                        size=c["raids"][raid_type]["size"],
+                        members=members,
+                    )
+                )
+        return rows, rosters, rb.players_from_rows(rows, c["nights"], c["raids"])
+
+    def test_twenty_man_cheaper_and_rebuild(self):
+        c = config()
+        rows, rosters, players = self.make_players(
+            c, [("n1", "10", self.SMALL, True), ("n2", "20", self.LARGE[:17], False)]
+        )
+        plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("20", "n2", 18))
+        self.assertEqual(len(plan["recruits"]), 1)
+        self.assertTrue(plan["recruits"][0]["name"].startswith("PUG "))
+        self.assertIn("1 PUG", plan["message"])
+        self.assertIn("PUGs added to the list.", plan["message"])
+        self.assertEqual(plan["recruits"][0]["availability"], ["n2_20"])
+        self.assertIn("Extra 20-man", plan["message"])
+        self.assertIn("18/20", plan["message"])
+        validate_recruits(plan["recruits"], rows)
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        c["solver"]["time_limit_seconds"] = 5
+        result = rb.solve_once(players, c, [], [])
+        active = result["active_raids"]
+        self.assertEqual(len(active), 2)
+        self.assertEqual(
+            {(n, result["raid_instances"][rid]["raid_type"]) for n, rid in active},
+            {("n1", "10"), ("n2", "20")},
+        )
+        self.assertEqual(sum(len(result["slots"][slot]) for slot in active), 28)
+
+    def test_no_second_twenty_man_on_either_night(self):
+        c = config()
+        _, rosters, players = self.make_players(
+            c,
+            [
+                ("n1", "20", self.LARGE, True),
+                ("n2", "20", self.LARGE, True),
+                ("n1", "10", self.SMALL[:9], False),
+            ],
+        )
+        with mock.patch.object(rr, "_plan", wraps=rr._plan) as search:
+            plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
+        self.assertEqual(
+            {(call.args[-2], call.args[-1]) for call in search.call_args_list},
+            {("n1", "10"), ("n2", "10")},
+        )
+        self.assertEqual(plan["raid_type"], "10")
+        self.assertEqual(plan["recruits"], [])
+        self.assertTrue(plan["minimum_proven"])
+
+    def test_twenty_man_missing_healer(self):
+        c = config()
+        roles = self.LARGE[:5] + self.LARGE[6:]  # 19 signups, only three healers
+        rows, rosters, players = self.make_players(c, [("n1", "20", roles, False)])
+        plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("20", "n1", 20))
+        self.assertEqual([r["role"] for r in plan["recruits"]], ["healer"])
+        self.assertEqual(plan["recruits"][0]["availability"], ["n1_20"])
+        validate_recruits(plan["recruits"], rows)
+
+    def test_existing_raid_must_fill_and_recruit_availability_is_exact(self):
+        c = config()
+        _, rosters, players = self.make_players(
+            c,
+            [("n1", "20", self.LARGE[:19], True), ("n1", "10", self.SMALL[:8], False)],
+        )
+        plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("10", "n1", 9))
+        self.assertEqual(
+            Counter(tuple(r["availability"]) for r in plan["recruits"]),
+            {("n1_20",): 1, ("n1_10",): 1},
+        )
+
+    def test_tied_full_rosters_prefer_larger_and_zero_recruit_plans(self):
+        c = config()
+        _, rosters, players = self.make_players(
+            c, [("n1", "10", self.SMALL, False), ("n2", "20", self.LARGE, False)]
+        )
+
+        # The mandatory-activation constraint can demand both when both are
+        # already viable. Test the deterministic cross-candidate tie rule
+        # independently, with model results that are individually feasible.
+        def search(players, c, counts, previous, prior_slots, n, t):
+            if (n, t) not in (("n1", "10"), ("n2", "20")):
+                return None, rr.cp_model.INFEASIBLE
+            size = c["raids"][t]["size"]
+            return dict(
+                feasible=True,
+                recruits=[],
+                night=n,
+                raid_type=t,
+                capacity=size,
+                new_size=size,
+                penalty=0,
+                minimum_proven=True,
+            ), rr.cp_model.OPTIMAL
+
+        with mock.patch.object(rr, "_plan", side_effect=search):
+            plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
+        self.assertEqual(plan["raid_type"], "20")
+        self.assertEqual(plan["recruits"], [])
+        self.assertTrue(plan["minimum_proven"])
+
+
+class Relationships(unittest.TestCase):
+    def test_pair_storage_and_identity_scope(self):
+        from player_profiles import restrict_relationships
+
+        rows = [
+            dict(row(i, "dps", "mage", "fire", n1_10="yes"), profile_id_stable="yes")
+            for i in (1, 2)
+        ]
+        c = config()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "player_profiles.json"
+            store = ProfileStore(path)
+            store.observe(rows, "raid-helper", c["nights"], c["raids"])
+            store.set_relationship("raid-helper", "2", "1", "friend")
+            self.assertEqual(
+                ProfileStore(path).relationship_pairs("raid-helper"),
+                [dict(a="1", b="2", kind="friend")],
+            )
+            store.set_relationship("raid-helper", "1", "2", "avoid")
+            pairs = store.relationship_pairs("raid-helper")
+            self.assertEqual(len(pairs), 1)
+            self.assertEqual(pairs[0]["kind"], "avoid")
+            self.assertEqual(store.relationship_pairs("csv"), [])
+            with self.assertRaises(ValueError):
+                store.set_relationship("raid-helper", "1", "1", "friend")
+            rows[0]["character"] = "AnotherAlt"
+            self.assertEqual(restrict_relationships(rows, "raid-helper", pairs), pairs)
+            rows[0]["profile_id_stable"] = "no"
+            self.assertEqual(restrict_relationships(rows, "raid-helper", pairs), [])
+            store.remove_relationship("raid-helper", "2", "1")
+            self.assertEqual(ProfileStore(path).relationship_pairs("raid-helper"), [])
+
+    def test_relationships_preserve_primary_and_assignments(self):
+        c = config()
+        c["solver"].update(time_limit_seconds=3, absolute_gap_points=0)
+        c["solver"]["early_stop"]["enabled"] = False
+        c["relationships"].update(max_score_loss=0, time_limit_seconds=10)
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ]
+        roles *= 2
+        roles += [("dps", "mage", "fire")] * 12
+        rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        baseline = rb.solve_once(players, c, [], [])
+        rosters = [members for members in baseline["slots"].values() if members]
+        self.assertEqual(sorted(map(len, rosters)), [10, 10])
+        a = [p.name for p, r in rosters[0] if r == "dps"]
+        b = [p.name for p, r in rosters[1] if r == "dps"]
+        pairs = [
+            dict(a=a[0], b=a[1], kind="avoid"),
+            dict(a=a[0], b=b[0], kind="friend"),
+        ]
+        final = rb.optimize_relationships(players, c, [], [], baseline, pairs)
+        self.assertEqual(final["relationship_summary"]["score"], 1)
+        self.assertGreaterEqual(final["solver_stats"]["score"], baseline["solver_stats"]["score"])
+        self.assertEqual(final["active_raids"], baseline["active_raids"])
+        self.assertEqual(
+            {k: len(v) for k, v in final["slots"].items()},
+            {k: len(v) for k, v in baseline["slots"].items()},
+        )
+        self.assertEqual(
+            Counter(p.name for members in final["slots"].values() for p, _ in members),
+            Counter(p.name for members in baseline["slots"].values() for p, _ in members),
+        )
+        self.assertEqual(final["short"], baseline["short"])
+
+
+class RaidViability(unittest.TestCase):
+    def solve(self, roles):
+        c = config()
+        c["solver"]["time_limit_seconds"] = 5
+        c["solver"]["early_stop"]["enabled"] = False
+        rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        result = rb.solve_once(players, c, [], [])
+        result["solver_passes"] = [result["solver_stats"]]
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        return c, players, result, output
+
+    def test_cancelled_report_uses_shared_role_aware_threshold(self):
+        import contextlib
+        import io
+
+        c = config()
+        c["nights"] = {"n1": c["nights"]["n1"]}
+        # The role minimum sum can exceed the 90% occupancy minimum.
+        rc = dict(c["raids"]["10"], min_healers=3, run=1, raid_type="10")
+        result = dict(
+            slots={},
+            active_raids=set(),
+            cancelled={("n1", "10"): 0},
+            raid_instances={"10": rc},
+            optimal=True,
+        )
+        report = io.StringIO()
+        with contextlib.redirect_stdout(report):
+            rb.report([], result, c, [], [])
+        self.assertIn("10 role-qualified seats needed", report.getvalue())
+        self.assertNotIn("9 role-qualified seats needed", report.getvalue())
+
+    def test_dps_only_is_incomplete_not_scheduled(self):
+        c, players, result, output = self.solve([("dps", "mage", "fire")] * 12)
+        self.assertFalse(result["active_raids"])
+        self.assertEqual(output["metrics"]["raids"], 0)
+        self.assertEqual(output["metrics"]["filled"], 0)
+        self.assertEqual(output["metrics"]["placed"], 0)
+        draft = next(r for r in output["rosters"] if r.get("incomplete"))
+        self.assertEqual(len(draft["draft_members"]), 6)
+        self.assertEqual(Counter(draft["draft_vacancies"]), {"tank": 2, "healer": 2})
+        self.assertEqual(draft["seats_needed"], 4)
+        self.assertEqual(draft["shortages"], {"tank": 2, "healer": 2, "dps": 0})
+        self.assertFalse(draft["members"])
+        from raid_discord import messages
+
+        self.assertEqual(messages(output, draft), [])
+        plan = rr.calculate(players, c, output["rosters"], lambda *a, **k: None)
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual(Counter(r["role"] for r in plan["recruits"]), {"tank": 2, "healer": 2})
+
+    def test_protect_support_and_require_nine(self):
+        support = [("tank", "warrior", "protection")] * 2 + [("healer", "priest", "holy")] * 2
+        for dps in (4, 5, 16):
+            with self.subTest(dps=dps):
+                _c, _players, _result, output = self.solve(
+                    support + [("dps", "mage", "fire")] * dps
+                )
+                self.assertEqual(output["metrics"]["raids"], int(dps >= 5))
+                if dps == 4:
+                    d = next(r for r in output["rosters"] if r.get("incomplete"))
+                    self.assertEqual(
+                        Counter(p["role"] for p in d["draft_members"]),
+                        {"tank": 2, "healer": 2, "dps": 4},
+                    )
+                    self.assertEqual(d["seats_needed"], 1)
+                    self.assertEqual(d["draft_vacancies"], ["dps", "flex"])
+                else:
+                    r = next(r for r in output["rosters"] if not r["cancelled"])
+                    self.assertEqual(r["roles"]["tank"], 2)
+                    self.assertEqual(r["roles"]["healer"], 2)
+                    self.assertGreaterEqual(len(r["members"]), 9)
+                    if dps == 16:
+                        self.assertTrue(
+                            any(r.get("incomplete") and r["run"] == 2 for r in output["rosters"])
+                        )
+
+    def test_draft_reserves_missing_tank_even_with_excess_dps(self):
+        import contextlib
+        import io
+
+        c, players, result, output = self.solve(
+            [
+                ("tank", "warrior", "protection"),
+                ("healer", "priest", "holy"),
+                ("healer", "shaman", "restoration"),
+            ]
+            + [("dps", "mage", "fire")] * 10
+        )
+        draft = next(r for r in output["rosters"] if r.get("incomplete"))
+        self.assertEqual(len(draft["draft_members"]), 9)
+        self.assertEqual(
+            Counter(p["role"] for p in draft["draft_members"]),
+            {"tank": 1, "healer": 2, "dps": 6},
+        )
+        self.assertEqual(draft["draft_vacancies"], ["tank"])
+        self.assertEqual(draft["seats_needed"], 1)
+        self.assertEqual(output["metrics"]["raids"], 0)
+        report = io.StringIO()
+        with contextlib.redirect_stdout(report):
+            rb.report(players, result, c, [], [])
+        self.assertIn("EMPTY — TANK needed", report.getvalue())
+        self.assertIn("Proposed 9/10", report.getvalue())
+        try:
+            from raid_gui import RaidApp
+        except ImportError:
+            return
+        # Exercise actual GUI rendering without requiring a graphical display.
+        app = mock.Mock()
+        app.result = {"rosters": [draft]}
+        app.raid_tree.selection.return_value = ["0"]
+        app.party_tree.get_children.return_value = []
+        app.effect_tree.get_children.return_value = []
+        RaidApp.show_raid(app)
+        inserted = [call.kwargs["values"] for call in app.party_tree.insert.call_args_list]
+        self.assertEqual(len(inserted), 10)
+        self.assertIn(("Draft", "EMPTY", "Tank", "Required role", ""), inserted)
+
+    def test_twenty_man_draft_reserves_support_and_open_slots(self):
+        import raid_viability as v
+
+        c = config()
+        roles = (
+            [("tank", "warrior", "protection")] * 2
+            + [("healer", "priest", "holy")] * 3
+            + [("dps", "mage", "fire")] * 18
+        )
+        players = rb.players_from_rows(
+            [row(i, r, cl, s, n1_20="yes") for i, (r, cl, s) in enumerate(roles)],
+            c["nights"],
+            c["raids"],
+        )
+        members = v.draft_members(players, c["raids"]["20"])
+        self.assertEqual(len(members), 19)
+        self.assertEqual(Counter(r for _, r in members), {"tank": 2, "healer": 3, "dps": 14})
+
+    def test_distinct_flexible_players(self):
+        import raid_viability as v
+
+        rc = config()["raids"]["10"]
+        roles = [["tank", "healer", "dps"]] * 3 + [["dps"]] * 9
+        self.assertFalse(v.pool_can_fill(roles, rc, 1))
+        roles.append(["tank", "healer", "dps"])
+        self.assertTrue(v.pool_can_fill(roles, rc, 1))
+
+
+class RaidHelperDates(unittest.TestCase):
+    @staticmethod
+    def ts(y, m, d, h, minute=0):
+        return int(datetime(y, m, d, h, minute, tzinfo=timezone.utc).timestamp())
+
+    def test_timestamp_first_and_timezone(self):
+        ev = dict(id="1", date="23-12-2026", startTime=str(self.ts(2026, 12, 23, 2)))
+        warnings = []
+        self.assertEqual(rh.date_of(ev, warnings=warnings), date(2026, 12, 22))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("America/New_York", warnings[0])
+        self.assertEqual(rh.date_of(ev, "UTC"), date(2026, 12, 23))
+        ev.update(date="02-07-2026", startTime=self.ts(2026, 7, 2, 4, 30))
+        self.assertEqual(rh.date_of(ev), date(2026, 7, 2))  # EDT, not fixed EST
+
+    def test_fallback_and_invalid_input(self):
+        self.assertEqual(rh.date_of(dict(date="22-12-2026")), date(2026, 12, 22))
+        self.assertEqual(rh.date_of(dict(date="22-12-2026", startTime="")), date(2026, 12, 22))
+        self.assertEqual(
+            rh.date_of(dict(date="invalid", startTime=self.ts(2026, 12, 23, 2))),
+            date(2026, 12, 22),
+        )
+        with self.assertRaisesRegex(rh.RaidHelperError, "invalid startTime"):
+            rh.date_of(dict(id="2", date="22-12-2026", startTime="oops"))
+        with self.assertRaisesRegex(rh.RaidHelperError, "no valid startTime or date"):
+            rh.date_of(dict(id="2", date="oops"))
+        with self.assertRaisesRegex(rh.RaidHelperError, "Unknown event timezone"):
+            rh.date_of(dict(startTime=self.ts(2026, 12, 23, 2)), "Not/AZone")
+
+    def test_late_night_mapping_and_export_metadata(self):
+        c = config()
+        events = [
+            dict(
+                id="1",
+                title="10 Man",
+                date="23-12-2026",
+                startTime=self.ts(2026, 12, 23, 2),
+                signUps=[],
+            ),
+            dict(
+                id="2",
+                title="20 Man",
+                date="28-12-2026",
+                startTime=self.ts(2026, 12, 28, 2),
+                signUps=[],
+            ),
+        ]
+        sources = {}
+        _, summary, warnings = rh.events_to_rows(events, c, event_sources=sources)
+        self.assertEqual(sources["n1_10"]["date"], "2026-12-22")
+        self.assertEqual(sources["n2_20"]["date"], "2026-12-27")
+        self.assertIn("22-12-2026", summary[0])
+        self.assertEqual(len(warnings), 2)
+
+    def test_tuesday_reset_boundary(self):
+        before = dict(
+            id="1",
+            title="10 Man",
+            date="29-12-2026",
+            startTime=self.ts(2026, 12, 29, 4, 59),
+            signUps=[],
+        )
+        after = dict(
+            id="2",
+            title="20 Man",
+            date="29-12-2026",
+            startTime=self.ts(2026, 12, 29, 5),
+            signUps=[],
+        )
+        self.assertEqual(rh.lockout_week_start(rh.date_of(before)), date(2026, 12, 22))
+        self.assertEqual(rh.lockout_week_start(rh.date_of(after)), date(2026, 12, 29))
+        with self.assertRaisesRegex(rh.RaidHelperError, "multiple Tuesday-Monday lockout weeks"):
+            rh.events_to_rows([before, after], config())
+
+
+class SignupPriority(unittest.TestCase):
+    def test_import_retains_status_per_event_and_tentative_exclusion(self):
+        c = config()
+
+        def signup(uid, status):
+            return dict(
+                userId=str(uid),
+                name=f"P{uid}",
+                className=status,
+                specName="Fire",
+                roleName="DPS",
+            )
+
+        events = [
+            dict(
+                id="10",
+                title="10 Man",
+                date="22-12-2026",
+                signUps=[
+                    signup(1, "Tentative"),
+                    signup(2, "Bench"),
+                    signup(3, "Mage"),
+                    signup(4, "Late"),
+                ],
+            ),
+            dict(id="20", title="20 Man", date="22-12-2026", signUps=[signup(1, "Mage")]),
+        ]
+        rows, summary, _ = rh.events_to_rows(events, c)
+        players = {p.name: p for p in rb.players_from_rows(rows, c["nights"], c["raids"])}
+        self.assertEqual(players["1"].signup_state("n1", "10"), "tentative")
+        self.assertFalse(players["1"].confirmed_signup("n1", "10"))
+        self.assertTrue(players["1"].confirmed_signup("n1", "20"))
+        self.assertEqual(players["2"].signup_state("n1", "10"), "bench")
+        self.assertFalse(players["2"].confirmed_signup("n1", "10"))
+        self.assertTrue(players["3"].confirmed_signup("n1", "10"))
+        self.assertEqual(players["4"].signup_bonus("n1", "10", c["weights"]), 500)
+        self.assertEqual(players["2"].signup_bonus("n1", "10", c["weights"]), 1450)
+        self.assertIn("1 bench", summary[1])
+        excluded, _, _ = rh.events_to_rows(events, c, tentative="exclude")
+        p = next(
+            p for p in rb.players_from_rows(excluded, c["nights"], c["raids"]) if p.name == "1"
+        )
+        self.assertEqual(p.avail, {("n1", "20")})
+
+    def _solve(self, rows):
+        c = config()
+        c["solver"].update(time_limit_seconds=5, num_workers=1, absolute_gap_points=0)
+        c["solver"]["early_stop"]["enabled"] = False
+        c["relationships"]["enabled"] = False
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        result = rb.solve(players, c, [], [])
+        return c, players, result
+
+    def test_confirmed_gets_spare_seats_and_fallbacks_still_fill(self):
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 8
+        rows = [
+            row(
+                i,
+                r,
+                cl,
+                s,
+                n1_10="yes",
+                n1_10_status=(
+                    "tentative"
+                    if i == 0
+                    else "bench"
+                    if i == 2
+                    else "tentative"
+                    if i == 4
+                    else "bench"
+                    if i == 5
+                    else "available"
+                ),
+            )
+            for i, (r, cl, s) in enumerate(roles)
+        ]
+        c, players, result = self._solve(rows)
+        members = result["slots"]["n1", "10"]
+        ids = {p.name for p, r in members}
+        self.assertEqual(len(ids), 10)
+        self.assertEqual(ids, {"0", "1", "2", "3", "6", "7", "8", "9", "10", "11"})
+        self.assertEqual(sum(p.confirmed_signup("n1", "10") for p, r in members), 8)
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        roster = next(r for r in output["rosters"] if not r["cancelled"])
+        self.assertEqual(
+            Counter(p["signup_status"] for p in roster["members"]),
+            {"available": 8, "tentative": 1, "bench": 1},
+        )
+        editor = RosterEditor(
+            dict(
+                output,
+                planning_rows=rows,
+                planning_buffs={"buffs": [], "group_buffs": []},
+            ),
+            dict(config=c),
+        )
+        self.assertEqual(
+            editor.current["points"]["confirmed_signup"],
+            8 * c["weights"]["confirmed_signup"] + c["weights"]["bench_signup"],
+        )
+        before = editor.current["score"]
+        # Manual swap to an identical tentative player loses exactly the signup bonus.
+        party = next(k for k, m in editor.layout.items() if any(pid == "6" for pid, r in m))
+        editor.move("4", ("n1", None, None), party, "6")
+        self.assertEqual(editor.current["score"], before - c["weights"]["confirmed_signup"])
+
+    def test_bench_and_late_weight_order(self):
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 8
+        rows = [
+            row(
+                i,
+                r,
+                cl,
+                s,
+                n1_10="yes",
+                n1_10_status={9: "bench", 10: "late", 11: "tentative"}.get(i, "available"),
+            )
+            for i, (r, cl, s) in enumerate(roles)
+        ]
+        _c, _players, result = self._solve(rows)
+        self.assertEqual(
+            {p.name for p, r in result["slots"]["n1", "10"]},
+            {str(i) for i in range(10)},
+        )
+        _c, _players, result = self._solve([r for r in rows if r["player"] != "9"])
+        self.assertIn("10", {p.name for p, r in result["slots"]["n1", "10"]})
+        self.assertNotIn("11", {p.name for p, r in result["slots"]["n1", "10"]})
+
+    def test_weekly_lockout_prefers_confirmed_night_not_player_global_status(self):
+        base = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 5
+        rows = [
+            row(i + offset, r, cl, s, **{n + "_10": "yes"})
+            for n, offset in (("n1", 0), ("n2", 10))
+            for i, (r, cl, s) in enumerate(base)
+        ]
+        rows.append(
+            row(
+                99,
+                "dps",
+                "mage",
+                "fire",
+                n1_10="yes",
+                n1_10_status="tentative",
+                n2_10="yes",
+                n2_10_status="available",
+            )
+        )
+        _c, _players, result = self._solve(rows)
+        self.assertEqual(len(result["slots"]["n1", "10"]), 9)
+        self.assertEqual(len(result["slots"]["n2", "10"]), 10)
+        self.assertIn("99", {p.name for p, r in result["slots"]["n2", "10"]})
+        self.assertNotIn("99", {p.name for p, r in result["slots"]["n1", "10"]})
+
+
+class RaidRules(unittest.TestCase):
+    def test_hunter_spec_normalization_and_role_signup_changes(self):
+        c = config()
+        for first, second in (("Marksman", "Survival"), ("Survival", "Marksmanship")):
+            events = [
+                dict(
+                    id="1",
+                    title="10 Man",
+                    date="22-12-2026",
+                    signUps=[
+                        dict(
+                            userId="hunt",
+                            name="Hunter",
+                            className="Hunter",
+                            specName=first,
+                            roleName="DPS",
+                        ),
+                        dict(
+                            userId="druid",
+                            name="Druid",
+                            className="Druid",
+                            specName="Restoration",
+                            roleName="Healers",
+                        ),
+                    ],
+                ),
+                dict(
+                    id="2",
+                    title="20 Man",
+                    date="27-12-2026",
+                    signUps=[
+                        dict(
+                            userId="hunt",
+                            name="Hunter",
+                            className="Hunter",
+                            specName=second,
+                            roleName="DPS",
+                        ),
+                        dict(
+                            userId="druid",
+                            name="Druid",
+                            className="Druid",
+                            specName="Balance",
+                            roleName="DPS",
+                        ),
+                    ],
+                ),
+            ]
+            rows, _, warnings = rh.events_to_rows(events, c)
+            self.assertEqual(warnings, [])
+            hunter, druid = rb.players_from_rows(
+                rows, c["nights"], c["raids"], allow_cross_role=True
+            )
+            for n, t in hunter.avail:
+                self.assertEqual(hunter.for_event(n, t).spec, "marksmanship")
+                self.assertEqual(hunter.for_event(n, t).dps_style("dps"), "ranged")
+            self.assertEqual(druid.for_event("n1", "10").role, "healer")
+            self.assertEqual(druid.for_event("n2", "20").role, "dps")
+            self.assertIn("healer", druid.for_event("n2", "20").allowed_roles())
+        p = rb.players_from_rows(
+            [
+                row(
+                    1,
+                    "dps",
+                    "hunter",
+                    "survival",
+                    n1_10="yes",
+                    n2_20="yes",
+                    n2_20_spec="marksman",
+                )
+            ],
+            c["nights"],
+            c["raids"],
+        )[0]
+        self.assertEqual(p.for_event("n1", "10").spec, "marksmanship")
+        single = rb.players_from_rows(
+            [row(1, "dps", "hunter", "survival", n1_10="yes")], c["nights"], c["raids"]
+        )[0]
+        self.assertEqual(single.dps_style("dps"), "melee")
+
+    def test_minimum_role_changes_and_necessary_cross_role_chain(self):
+        from itertools import product
+        from types import SimpleNamespace
+
+        import raid_viability as v
+        from ortools.sat.python import cp_model
+
+        rc = dict(size=5, min_tanks=1, max_tanks=1, min_healers=1, max_healers=2, min_dps=2)
+        cases = [
+            [
+                ("tank", ["tank", "dps"]),
+                ("healer", ["healer", "dps"]),
+                ("dps", ["dps", "tank", "healer"]),
+                ("dps", ["dps"]),
+                ("dps", ["dps"]),
+            ],
+            [
+                ("tank", ["tank", "healer", "dps"]),
+                ("dps", ["dps", "tank"]),
+                ("dps", ["dps"]),
+                ("dps", ["dps"]),
+                ("dps", ["dps"]),
+            ],
+            [
+                ("healer", ["healer", "dps"]),
+                ("healer", ["healer", "dps"]),
+                ("healer", ["healer", "dps"]),
+                ("tank", ["tank", "dps"]),
+                ("dps", ["dps"]),
+            ],
+        ]
+        for signatures in cases:
+            expected = min(
+                sum(a != signed for a, (signed, _) in zip(assignment, signatures))
+                for assignment in product(*(allowed for _, allowed in signatures))
+                if all(
+                    lo <= assignment.count(role) <= hi
+                    for role, lo, hi in zip(v.ROLES, v.minimums(rc), v.maximums(rc))
+                )
+            )
+            m = cp_model.CpModel()
+            entries = []
+            changes = []
+            for i, (signed, allowed) in enumerate(signatures):
+                p = SimpleNamespace(role=signed, allowed_roles=lambda allowed=allowed: allowed)
+                xs = []
+                for role in allowed:
+                    x = m.NewBoolVar(f"{i}_{role}")
+                    entries.append((p, role, x))
+                    xs.append(x)
+                    if role != signed:
+                        changes.append(x)
+                m.Add(sum(xs) == 1)
+            counts = {role: sum(x for _, r, x in entries if r == role) for role in v.ROLES}
+            for role, lo, hi in zip(v.ROLES, v.minimums(rc), v.maximums(rc)):
+                m.AddLinearConstraint(counts[role], lo, hi)
+            v.enforce_minimum_role_changes(m, entries, rc, counts, "test")
+            m.Maximize(sum(changes))  # even an adversarial score cannot create needless changes
+            solver = cp_model.CpSolver()
+            self.assertEqual(solver.Solve(m), cp_model.OPTIMAL)
+            self.assertEqual(solver.Value(sum(changes)), expected)
+
+    def test_support_role_learned_by_same_class_only(self):
+        c = config()
+        r = row(
+            1,
+            "tank",
+            "paladin",
+            "protection",
+            n1_10="yes",
+            n2_20="yes",
+            n2_20_role="healer",
+            n2_20_spec="holy",
+        )
+        p = rb.players_from_rows([r], c["nights"], c["raids"], allow_cross_role=True)[0]
+        self.assertEqual(p.for_event("n1", "10").spec_for_role("healer"), "holy")
+        self.assertEqual(p.for_event("n2", "20").spec_for_role("tank"), "protection")
+        self.assertEqual(p.avail, {("n1", "10"), ("n2", "20")})
+        r["n2_20_class"] = "priest"
+        p = rb.players_from_rows([r], c["nights"], c["raids"], allow_cross_role=True)[0]
+        self.assertNotIn("tank", p.for_event("n2", "20").allowed_roles())
+
+    def test_signup_scope_cross_role_and_absence(self):
+        c = config()
+        r = row(
+            1,
+            "dps",
+            "druid",
+            "balance",
+            n1_10="yes",
+            n2_20="yes",
+            n2_20_role="healer",
+            n2_20_spec="restoration",
+        )
+        p = rb.players_from_rows([r], c["nights"], c["raids"], allow_cross_role=True)[0]
+        self.assertEqual(p.avail, {("n1", "10"), ("n2", "20")})
+        self.assertEqual(p.for_event("n1", "10").spec_for_role("healer"), "restoration")
+        strict = rb.players_from_rows([r], c["nights"], c["raids"])[0]
+        self.assertEqual(strict.allowed_roles(), ["dps"])
+        r["n2_10"] = "absent"
+        p = rb.players_from_rows([r], c["nights"], c["raids"], allow_cross_role=True)[0]
+        self.assertEqual(p.avail, {("n1", "10"), ("n2", "20")})
+        self.assertEqual(p.status["n2"], "available")
+        self.assertIn("healer", p.allowed_roles())
+        self.assertEqual(len(p.warnings), 1)
+        self.assertIn("Barrow Deeps", p.warnings[0])
+        self.assertIn("Hyjal Summit", p.warnings[0])
+        self.assertIn(c["nights"]["n2"], p.warnings[0])
+
+    def test_absence_is_raid_specific_and_only_valid_signups_count(self):
+        c = config()
+        for marks, expected, status, warnings in [
+            (dict(n1_10="ABSENT", n1_20="yes"), {("n1", "20")}, "available", 1),
+            (dict(n1_10="yes", n1_20="abs"), {("n1", "10")}, "available", 1),
+            (dict(n1_10="ABSENT"), set(), "absent_marked", 0),
+            (dict(n1_10="ABSENT", n1_20="ABSENT"), set(), "absent_marked", 0),
+            (dict(n1_10="yes"), {("n1", "10")}, "available", 0),
+            (dict(n1_10="ABSENT", n2_10="yes"), {("n2", "10")}, "absent_marked", 0),
+            ({}, set(), "none", 0),
+        ]:
+            with self.subTest(marks=marks):
+                p = rb.players_from_rows(
+                    [row(1, "dps", "mage", "fire", **marks)], c["nights"], c["raids"]
+                )[0]
+                self.assertEqual(p.avail, expected)
+                self.assertEqual(p.status["n1"], status)
+                self.assertEqual(len(p.warnings), warnings)
+
+    def test_raid_helper_absence_does_not_override_other_event(self):
+        c = config()
+        signups = [
+            {
+                "userId": "1",
+                "name": "Mixed",
+                "className": "Mage",
+                "specName": "Fire",
+                "roleName": "DPS",
+            },
+            {"userId": "2", "name": "Absent", "className": "Absence"},
+        ]
+        events = [
+            {
+                "id": "10",
+                "title": "10 Man",
+                "date": "22-12-2026",
+                "signUps": [{"userId": "1", "name": "Mixed", "className": "Absence"}],
+            },
+            {"id": "20", "title": "20 Man", "date": "22-12-2026", "signUps": signups},
+        ]
+        rows, _, _ = rh.events_to_rows(events, c)
+        p, absent = rb.players_from_rows(rows, c["nights"], c["raids"])
+        self.assertEqual(p.avail, {("n1", "20")})
+        self.assertEqual(p.marks["n1", "10"], "absent")
+        self.assertEqual(len(p.warnings), 1)
+        self.assertFalse(absent.avail)
+        with tempfile.TemporaryDirectory() as d:
+            store = ProfileStore(Path(d) / "profiles.json")
+            store.observe(rows, "raid-helper", c["nights"], c["raids"])
+            self.assertEqual(
+                store.data["raid-helper"]["1"]["observed"],
+                [dict(**{"class": "mage"}, spec="fire", role="dps")],
+            )
+            self.assertEqual(store.data["raid-helper"]["2"]["observed"], [])
+
+    def test_conflicting_signup_schedulable_and_reported(self):
+        c = config()
+        c["solver"]["time_limit_seconds"] = 3
+        c["solver"]["early_stop"]["enabled"] = False
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 5
+        rows = [
+            row(i, r, cl, s, n1_10="yes", n1_20="ABSENT" if i == 0 else "")
+            for i, (r, cl, s) in enumerate(roles)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            with mock.patch.object(rb, "solve", wraps=rb.solve) as shared_solve:
+                result = run(
+                    dict(
+                        config=c,
+                        mode="csv",
+                        csv_path=str(path),
+                        recruits=[],
+                        cross_role=True,
+                    )
+                )
+                shared_solve.assert_called_once()
+                self.assertIsNotNone(shared_solve.call_args.kwargs.get("on_progress"))
+        self.assertEqual(result["metrics"]["raids"], 1)
+        self.assertEqual(result["metrics"]["filled"], 9)
+        player = next(p for p in result["players"] if p["player_id"] == "0")
+        self.assertTrue(player["placed"])
+        self.assertEqual(len(player["warnings"]), 1)
+        self.assertIn(player["warnings"][0], result["report"])
+        self.assertEqual(len(player["signups"]), 1)
+        self.assertEqual(player["signups"][0]["raid_type"], "10")
+        self.assertEqual(player["signups"][0]["signed_role"], "tank")
+        self.assertIn("dps", player["signups"][0]["allowed_roles"])
+        from raid_reporting import metrics, readable_report
+
+        self.assertEqual(
+            metrics(result)["Party buff points"],
+            result["stats"][-1]["party_buff_points"],
+        )
+        self.assertIn(player["warnings"][0], readable_report(result))
+        self.assertEqual(
+            next(r for r in result["rosters"] if not r["cancelled"])["raid_type"], "10"
+        )
+
+    def test_offspecs_and_reset(self):
+        c = config()
+        for cls, spec, role, expected in [
+            ("druid", "feral", "tank", "feral"),
+            ("druid", "restoration", "healer", "balance"),
+            ("shaman", "restoration", "healer", "elemental"),
+        ]:
+            p = rb.players_from_rows(
+                [row(1, role, cls, spec, n1_10="yes")], c["nights"], c["raids"]
+            )[0]
+            self.assertEqual(p.spec_for_role("dps"), expected)
+        self.assertEqual(rh.lockout_week_start(date(2026, 12, 28)), date(2026, 12, 22))
+        self.assertEqual(rh.lockout_week_start(date(2026, 12, 29)), date(2026, 12, 29))
+
+    def test_recruitment_support_roles(self):
+        c = config()
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        roles += [
+            ("tank", "paladin", "protection"),
+            ("healer", "druid", "restoration"),
+        ] + [("dps", "rogue", "combat")] * 6
+        rows = [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)]
+        players = rb.players_from_rows(rows, c["nights"], c["raids"])
+        existing = [
+            dict(
+                cancelled=False,
+                night_key="n1",
+                raid_type="10",
+                run=1,
+                members=[dict(player_id=str(i), role=roles[i][0]) for i in range(10)],
+            )
+        ]
+        c["solver"]["num_workers"] = 1
+        real_solver = rr.cp_model.CpSolver
+        solvers = []
+
+        def make_solver():
+            solver = real_solver()
+            solvers.append(solver)
+            return solver
+
+        with mock.patch.object(rr.cp_model, "CpSolver", side_effect=make_solver):
+            plan = rr.calculate(players, c, existing, lambda *a, **k: None)
+        self.assertTrue(solvers)
+        self.assertTrue(all(solver.parameters.num_workers == 1 for solver in solvers))
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual(plan["new_size"], 10)
+        self.assertEqual(Counter(r["role"] for r in plan["recruits"]), {"tank": 1, "healer": 1})
+        self.assertTrue(all(r["availability"] == ["n1_10"] for r in plan["recruits"]))
+        validate_recruits(plan["recruits"], rows)
+
+    def test_offline_demo_and_recruitment(self):
+        c = config()
+        # This integration test requires a full roster, not merely any feasible
+        # incumbent. Give the demo a reasonable search window on slow CPUs.
+        c["solver"]["time_limit_seconds"] = 25
+        c["solver"]["early_stop"].update(minimum_runtime_seconds=8, patience_seconds=5)
+        q = dict(
+            config=c,
+            mode="csv",
+            csv_path=str(ROOT / "tests" / "fixtures" / "example_signups.csv"),
+            recruits=[],
+            cross_role=True,
+        )
+        result = run(q)
+        self.assertEqual(result["metrics"]["raids"], 6)
+        self.assertEqual(result["metrics"]["filled"], 80)
+        self.assertEqual(result["metrics"]["both"], 40)
+        self._check_rosters(result, c)
+        editor = RosterEditor(result, q)
+        # Fixed roster score and optimizer score must agree, even after early termination.
+        self.assertEqual(editor.baseline["score"], round(result["stats"][-1]["score"]))
+        parties = [p for p in editor.layout if editor.layout[p]]
+        a = parties[0]
+        b = next(p for p in parties if p[:2] == a[:2] and p != a)
+        pid = editor.layout[a][0][0]
+        other = editor.layout[b][0][0]
+        original = editor.layout.copy()
+        editor.move(pid, a, b, other)
+        self.assertTrue(any(p == pid for p, _ in editor.layout[b]))
+        self.assertTrue(any(p == other for p, _ in editor.layout[a]))
+        edited = editor.result()
+        self.assertTrue(edited["manual_edit"])
+        self.assertIn("MANUALLY EDITED SCHEDULE", edited["report"])
+        self._check_rosters(edited, c)
+        self.assertEqual(edited["metrics"], result["metrics"])
+        editor.undo()
+        self.assertEqual(editor.layout, original)
+        with self.assertRaises(ValueError):
+            editor.move(pid, a, b)  # full target
+        self.assertEqual(editor.layout, original)
+        # Every demo player already raids both types; can't sneak in a repeat.
+        dest = next(p for p in parties if p[0] != a[0])
+        with self.assertRaises(ValueError):
+            editor.move(pid, a, dest, editor.layout[dest][0][0])
+        self.assertEqual(editor.layout, original)
+        players = rb.players_from_rows(
+            result["planning_rows"], c["nights"], c["raids"], allow_cross_role=True
+        )
+        plan = rr.calculate(players, c, result["rosters"], lambda *a, **k: None)
+        self.assertTrue(plan["minimum_proven"])
+        self.assertEqual(len(plan["recruits"]), 9)
+        self.assertEqual(plan["new_size"], 9)
+        q["recruits"] = plan["recruits"]
+        expanded = run(q)
+        self.assertEqual(expanded["metrics"]["raids"], 7)
+        self.assertEqual(expanded["metrics"]["filled"], 89)
+        self._check_rosters(expanded, c)
+
+    def test_manual_editor_bench_and_role_validation(self):
+        c = config()
+        rows = [
+            row(0, "tank", "warrior", "protection", n1_10="yes"),
+            row(1, "tank", "druid", "feral", n1_10="yes"),
+            row(2, "healer", "priest", "holy", n1_10="yes"),
+            row(3, "healer", "shaman", "restoration", n1_10="yes"),
+        ]
+        rows += [row(i, "dps", "mage", "fire", n1_10="yes") for i in range(4, 11)]
+        rows += [row(11, "dps", "rogue", "combat", n2_10="yes")]
+        roles = ["tank", "tank", "healer", "healer"] + ["dps"] * 6
+        members = [dict(player_id=str(i), role=r) for i, r in enumerate(roles)]
+        r = dict(
+            night_key="n1",
+            raid_type="10",
+            run=1,
+            size=10,
+            cancelled=False,
+            groups=[
+                dict(number=1, members=members[:5]),
+                dict(number=2, members=members[5:]),
+            ],
+        )
+        e = RosterEditor(dict(rosters=[r], planning_rows=rows), dict(config=c, cross_role=True))
+        a = ("n1", "10", 0)
+        b = ("n1", "10", 1)
+        bench = ("n1", None, None)
+        self.assertEqual(e.bench("n1"), ["10"])
+        e.move("10", bench, b, "5")
+        self.assertIn("5", e.bench("n1"))
+        self.assertNotIn("10", e.bench("n1"))
+        e.change_role("0", a, "dps")
+        self.assertTrue(any("missing 1 tank" in w for w in e.current["warnings"]))
+        self.assertLess(e.current["score"], e.baseline["score"])
+        with self.assertRaisesRegex(ValueError, "Incomplete roster"):
+            e.result()
+        with self.assertRaises(ValueError):
+            e.change_role("10", b, "tank")
+        e.undo()
+        e.undo()
+        self.assertEqual(e.layout, e.original_layout)
+        with self.assertRaises(ValueError):
+            e.move("11", ("n2", None, None), b, "5")
+        self.assertEqual(e.layout, e.original_layout)
+
+    def test_persistent_profiles_and_confirmed_offspecs(self):
+        c = config()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "player_profiles.json"
+            store = ProfileStore(path)
+            original = row(
+                5,
+                "healer",
+                "druid",
+                "restoration",
+                n1_10="yes",
+                profile_id_stable="yes",
+            )
+            original["character"] = "Original"
+            extra = row(
+                6,
+                "tank",
+                "warrior",
+                "protection",
+                n1_10="yes",
+                hypothetical="yes",
+                profile_id_stable="yes",
+            )
+            fallback = row(7, "dps", "mage", "fire", n1_10="yes", profile_id_stable="no")
+            store.observe([original, extra, fallback], "raid-helper", c["nights"], c["raids"])
+            self.assertEqual(set(store.data["raid-helper"]), {"5"})
+            store.update(
+                "raid-helper",
+                "5",
+                label="Main",
+                rank="Veteran",
+                notes="Prefers healing",
+                confirmed={"druid": {"healer": "restoration", "dps": "feral"}},
+            )
+            store = ProfileStore(path)
+            later = row(5, "dps", "druid", "balance", n2_20="yes", profile_id_stable="yes")
+            later["character"] = "Renamed"
+            store.observe([later], "raid-helper", c["nights"], c["raids"])
+            p = store.data["raid-helper"]["5"]
+            self.assertEqual(p["aliases"], ["Original", "Renamed"])
+            self.assertEqual(p["rank"], "Veteran")
+            store.update(
+                "raid-helper",
+                "5",
+                label=p["label"],
+                notes=p["notes"],
+                confirmed=p["confirmed"],
+            )
+            self.assertEqual(ProfileStore(path).data["raid-helper"]["5"]["rank"], "Veteran")
+            self.assertEqual(len(p["observed"]), 2)
+            self.assertEqual(store.overrides("csv"), {})
+            self.assertEqual(store.overrides("demo"), {})
+            overrides = restrict_overrides([later], "raid-helper", store.overrides("raid-helper"))
+            player = rb.players_from_rows(
+                [later],
+                c["nights"],
+                c["raids"],
+                allow_cross_role=True,
+                saved_offspecs=overrides,
+            )[0]
+            self.assertEqual(player.avail, {("n2", "20")})
+            self.assertEqual(player.spec_for_role("healer"), "restoration")
+            strict = rb.players_from_rows(
+                [later],
+                c["nights"],
+                c["raids"],
+                allow_cross_role=False,
+                saved_offspecs=overrides,
+            )[0]
+            self.assertEqual(strict.allowed_roles(), ["dps"])
+            support = rb.players_from_rows(
+                [original], c["nights"], c["raids"], saved_offspecs=overrides
+            )[0]
+            self.assertEqual(support.spec_for_role("dps"), "feral")
+            self.assertEqual(
+                restrict_overrides([dict(later, profile_id_stable="no")], "raid-helper", overrides),
+                {},
+            )
+            different = dict(later, **{"class": "mage", "spec": "fire"})
+            self.assertEqual(
+                rb.players_from_rows(
+                    [different],
+                    c["nights"],
+                    c["raids"],
+                    allow_cross_role=True,
+                    saved_offspecs=overrides,
+                )[0].allowed_roles(),
+                ["dps"],
+            )
+            with self.assertRaises(ValueError):
+                store.update(
+                    "raid-helper",
+                    "5",
+                    label="",
+                    rank="",
+                    notes="",
+                    confirmed={"mage": {"tank": "fire"}},
+                )
+            self.assertEqual(ProfileStore(path).data["raid-helper"]["5"]["rank"], "Veteran")
+            other = ProfileStore(path)
+            other.update("raid-helper", "5", label="Main", rank="Officer", notes="", confirmed={})
+            with self.assertRaises(ValueError):
+                store.update("raid-helper", "5", label="", rank="Old", notes="", confirmed={})
+            self.assertEqual(ProfileStore(path).data["raid-helper"]["5"]["rank"], "Officer")
+
+    def test_saved_offspec_worker_and_editor_snapshot(self):
+        c = config()
+        c["solver"]["time_limit_seconds"] = 5
+        c["solver"]["early_stop"]["enabled"] = False
+        rows = [
+            row(0, "tank", "warrior", "protection", n1_10="yes"),
+            row(1, "tank", "druid", "feral", n1_10="yes"),
+            row(2, "healer", "priest", "holy", n1_10="yes"),
+            row(3, "dps", "shaman", "elemental", n1_10="yes"),
+        ]
+        rows += [row(i, "dps", "mage", "fire", n1_10="yes") for i in range(4, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "signups.csv"
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            overrides = {"3": {"shaman": {"healer": "restoration"}}}
+            q = dict(
+                config=c,
+                mode="csv",
+                csv_path=str(path),
+                recruits=[],
+                cross_role=True,
+                saved_offspecs=overrides,
+            )
+            result = run(q)
+            self.assertEqual(result["planning_offspecs"], overrides)
+            roster = next(r for r in result["rosters"] if not r["cancelled"])
+            self.assertFalse(any(roster["shortages"].values()))
+            self.assertEqual(
+                next(p for p in roster["members"] if p["player_id"] == "3")["role"],
+                "healer",
+            )
+            editor = RosterEditor(result, dict(q, saved_offspecs={}))
+            party = next(k for k, v in editor.layout.items() if any(pid == "3" for pid, _ in v))
+            self.assertIn("healer", editor.roles("3", party))
+            self.assertEqual(editor.result()["planning_offspecs"], overrides)
+
+    def _check_rosters(self, result, c):
+        players = {
+            p.name: p
+            for p in rb.players_from_rows(
+                result["planning_rows"], c["nights"], c["raids"], allow_cross_role=True
+            )
+        }
+        nights, types = set(), set()
+        for roster in result["rosters"]:
+            if roster["cancelled"]:
+                continue
+            n, t = roster["night_key"], roster["raid_type"]
+            self.assertFalse(any(roster["shortages"].values()))
+            for member in roster["members"]:
+                uid = member["player_id"]
+                self.assertIn((n, t), players[uid].avail)
+                self.assertNotIn((uid, n), nights)
+                self.assertNotIn((uid, t), types)
+                self.assertIn(member["role"], players[uid].for_event(n, t).allowed_roles())
+                nights.add((uid, n))
+                types.add((uid, t))
+
+
+class ReadableReporting(unittest.TestCase):
+    def snapshot(self):
+        rules = config()
+
+        def member(pid, role="dps"):
+            return dict(
+                player_id=pid,
+                name="P" + pid,
+                role=role,
+                cls="Mage",
+                spec="Fire",
+                signup_status="available",
+            )
+
+        def person(pid, placed=False, both_possible=False, signups=(), low=False):
+            return dict(
+                player_id=pid,
+                name="P" + pid,
+                eligible=True,
+                placed=placed,
+                both=False,
+                both_possible=both_possible,
+                signups=list(signups),
+                low_priority=low,
+            )
+
+        def signup(n, r, role="dps", status="available"):
+            return dict(night_key=n, raid_type=r, allowed_roles=[role], status=status)
+
+        def raid(n, r, size, members, **extra):
+            return dict(
+                night=rules["nights"][n],
+                night_key=n,
+                raid_type=r,
+                run=1,
+                name=rules["raids"][r]["name"],
+                size=size,
+                members=members,
+                cancelled=False,
+                score=20,
+                **extra,
+            )
+
+        full = raid(
+            "n1",
+            "10",
+            2,
+            [member("1"), member("2")],
+            groups=[dict(number=1, members=[member("1"), member("2")], buff_points=7)],
+        )
+        other = raid("n2", "10", 2, [member("3"), member("4")])
+        draft = raid(
+            "n2",
+            "20",
+            20,
+            [],
+            incomplete=True,
+            draft_members=[member("5")],
+            shortages={"tank": 2, "healer": 4},
+        )
+        draft["cancelled"] = True
+        return dict(
+            rosters=[full, other, draft],
+            players=[
+                person(
+                    "1",
+                    True,
+                    True,
+                    [signup("n1", "10"), signup("n2", "10"), signup("n2", "20")],
+                ),
+                person("2", True, False, [signup("n1", "10"), signup("n1", "20")]),
+                person("3", True),
+                person("4", True),
+                person("5", False, False, [signup("n1", "10", status="bench")], low=True),
+            ],
+            metrics={"raids": 2, "filled": 4},
+            night_names=rules["nights"],
+            raid_rules=rules["raids"],
+            scoring_context={"weights": rules["weights"]},
+            relationship_summary={
+                "details": [dict(kind="friend", shared=0, both_placed=True, names=["P1", "P3"])]
+            },
+            report="original technical output",
+        )
+
+    def test_report_and_known_blockers(self):
+        import raid_reporting as rp
+
+        data = self.snapshot()
+        report = rp.readable_report(data)
+        self.assertIn("2 raids running", report)
+        self.assertIn("draft 1/20", report)
+        self.assertNotIn("weekly lockout", report)
+        self.assertIn("No running raid", report)
+        self.assertIn("All running groups are full", report)
+        self.assertIn("Signed up as bench", report)
+        self.assertIn("Low-priority profile", report)
+        self.assertIn("exact selection trade-off is not proven", report)
+        self.assertIn("P1 / P3: Prefer together — Not together", report)
+        self.assertEqual(rp.metrics(data)["Party buff points"], 7)
+        self.assertEqual(rp.metrics(data)["Filled seats"], 4)
+
+    def test_placement_explanations_ignore_alternate_nights_for_completed_type(self):
+        import raid_reporting as rp
+
+        data = self.snapshot()
+        player = data["players"][1]
+        player["signups"].append(dict(player["signups"][0], night_key="n2"))
+        lines = rp.explanation_lines(data)
+        self.assertFalse(any(line.startswith("P2 —") for line in lines))
+        # P1 missed a different type; do not complain about its second Barrow signup.
+        self.assertTrue(any(line.startswith("P1 —") for line in lines))
+        self.assertFalse(any("Night 2 (Sun) — Barrow Deeps" in line for line in lines))
+        self.assertTrue(any("Hyjal Summit" in line and "No running raid" in line for line in lines))
+
+    def test_same_night_and_open_role_blockers(self):
+        import raid_reporting as rp
+
+        data = self.snapshot()
+        player = data["players"][1]
+        self.assertIn(
+            "Already scheduled",
+            rp.missed_raid_explanations(data, player, rp.assignments(data))[0],
+        )
+        r = data["rosters"][0]
+        r["size"] = 3
+        r["shortages"] = {"tank": 1}
+        self.assertIn(
+            "reserved for required roles",
+            rp.missed_raid_explanations(data, data["players"][-1], rp.assignments(data))[0],
+        )
+
+    def test_comparison_counts_and_different_settings(self):
+        import copy
+
+        import raid_reporting as rp
+
+        before = self.snapshot()
+        after = copy.deepcopy(before)
+        after["rosters"][0]["members"].pop(0)
+        after["players"][0]["placed"] = False
+        after["scoring_context"]["weights"]["buff_base"] += 1
+        after["manual_edit"] = True
+        report = rp.comparison_report(before, after)
+        self.assertIn("Filled seats: 4 → 3 (-1)", report)
+        self.assertIn("Different players placed: 4 → 3 (-1)", report)
+        self.assertIn("Scoring settings changed", report)
+        self.assertIn("Current:  Not rostered", report)
+        self.assertIn(
+            "Save the current schedule as a baseline",
+            rp.comparison_report(None, before),
+        )
+        self.assertIn("No player assignments changed", rp.comparison_report(before, before))
+
+    def test_baseline_saved_as_independent_copy(self):
+        from raid_gui import RaidApp
+
+        app = mock.Mock()
+        app.roster_baseline = None
+        app.running = False
+        app.result = self.snapshot()
+        RaidApp.save_baseline(app)
+        app.result["players"][0]["name"] = "Changed"
+        self.assertEqual(app.roster_baseline["players"][0]["name"], "P1")
+        RaidApp.clear_baseline(app)
+        self.assertIsNone(app.roster_baseline)
+
+    def test_event_specific_role_options(self):
+        cfg = config()
+        rows = [
+            row(
+                "1",
+                "tank",
+                "warrior",
+                "protection",
+                n1_10="yes",
+                n2_20="yes",
+                n2_20_role="dps",
+                n2_20_spec="arms",
+            )
+        ]
+        players = rb.players_from_rows(rows, cfg["nights"], cfg["raids"], allow_cross_role=True)
+        self.assertEqual(players[0].for_event("n2", "20").role, "dps")
+        self.assertIn("tank", players[0].for_event("n2", "20").allowed_roles())
+
+
+if __name__ == "__main__":
+    unittest.main()

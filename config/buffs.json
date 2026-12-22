@@ -1,0 +1,1134 @@
+{
+  "_note": "WoW: Forever buff audit, Dec 19 2026. Coverage categories combine equivalent/non-stacking effects to prevent double scoring. needs_count represents distinct providers, slot limits sustained party buffs per provider, and role/spec filters use assigned specialization. Weights and benefit values are planning heuristics; unchanged categories retain their old weights. Resistances, pet-dependent effects other than the existing Imp assumption, encounter-specific utility, single-target cooldowns and caster-only debuffs remain out of scope. Raid-wide effects assume players are in range. Verified against published notes and spell references, not live combat tests.",
+  "buffs": [
+    {
+      "name": "Greater Blessing of Kings",
+      "kind": "buff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "note": "All paladins learn Kings. Each paladin can maintain one blessing on each player, with Greater Blessings selected by target class.",
+      "benefits": [
+        {
+          "value": 4
+        }
+      ]
+    },
+    {
+      "name": "Greater Blessing of Might / Wisdom (class-appropriate)",
+      "kind": "buff",
+      "weight": 4,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "needs_count": 2,
+      "note": "With Kings on every class, a second paladin can give Might to melee-oriented classes and Wisdom to mana-oriented classes. One blessing per paladin per player; a third gives extra flexibility to hybrids, not required for ordinary coverage.",
+      "benefits": [
+        {
+          "value": 4
+        }
+      ]
+    },
+    {
+      "name": "Prayer of Fortitude",
+      "kind": "buff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "priest"
+        }
+      ],
+      "benefits": [
+        {
+          "value": 4
+        }
+      ]
+    },
+    {
+      "name": "Prayer of Spirit",
+      "kind": "buff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "priest"
+        }
+      ],
+      "note": "Divine Spirit is baseline and Prayer of Spirit trainable at 60 in Forever; all priest specs qualify.",
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 4
+        },
+        {
+          "class": "mage",
+          "value": 4
+        },
+        {
+          "class": "priest",
+          "value": 4
+        },
+        {
+          "class": "warlock",
+          "value": 2
+        },
+        {
+          "class": "druid",
+          "spec": "balance",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": "elemental",
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "value": 1
+        },
+        {
+          "class": "hunter",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Gift of the Wild",
+      "kind": "buff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "druid"
+        }
+      ],
+      "benefits": [
+        {
+          "value": 4
+        }
+      ]
+    },
+    {
+      "name": "Arcane Brilliance",
+      "kind": "buff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "mage"
+        }
+      ],
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 4
+        },
+        {
+          "class": "mage",
+          "value": 3
+        },
+        {
+          "class": "warlock",
+          "value": 3
+        },
+        {
+          "class": "priest",
+          "value": 3
+        },
+        {
+          "class": "druid",
+          "spec": "balance",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "elemental",
+          "value": 3
+        },
+        {
+          "class": "paladin",
+          "value": 2
+        },
+        {
+          "class": "hunter",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Battle Shout",
+      "kind": "buff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "warrior"
+        }
+      ],
+      "note": "Raid-wide melee attack power, within shout range.",
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 4
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "Windfury / Flametongue Totem",
+      "kind": "buff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "shaman"
+        }
+      ],
+      "note": "Alternative melee weapon effects, both raid-wide and mutually exclusive on a player. Combined coverage uses the previous Windfury weight, treating either as equivalent for roster scoring; their actual DPS differs by weapon/class.",
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 4
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "Strength of Earth Totem",
+      "kind": "buff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "shaman"
+        }
+      ],
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 3
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Grace of Air Totem",
+      "kind": "buff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "shaman"
+        }
+      ],
+      "note": "Raid-wide Agility. Grace can stack with Windfury or Flametongue. A single shaman can use Grace (air) plus Flametongue (fire); using Windfury (air) instead of Flametongue alongside Grace requires two shamans. Coverage assumes the first combination is acceptable.",
+      "benefits": [
+        {
+          "class": "hunter",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "warrior",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Leader of the Pack / Moonkin Aura",
+      "kind": "buff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "druid",
+          "spec": "feral"
+        },
+        {
+          "class": "druid",
+          "spec": "balance"
+        }
+      ],
+      "note": "One raid-wide +3% all-crit effect. Blizzard reverted both to all critical strike types and mutual exclusivity on Nov 2. Either spec covers it; do not award both.",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 2
+        },
+        {
+          "value": 4
+        }
+      ]
+    },
+    {
+      "name": "Trueshot Aura",
+      "kind": "buff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "hunter",
+          "spec": "marksmanship"
+        }
+      ],
+      "note": "Ranged attack power only - mostly helps hunters",
+      "benefits": [
+        {
+          "class": "hunter",
+          "spec": [
+            "marksmanship",
+            "beast mastery",
+            "beastmastery"
+          ],
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "role": "dps",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Sunder Armor / Expose Armor",
+      "kind": "debuff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "warrior"
+        },
+        {
+          "class": "rogue"
+        }
+      ],
+      "note": "Equivalent major armor reduction (2250 at full stacks/combo points); model as one non-stacking effect. A community report in December raised concerns about armor reduction in dungeons; live raid behavior not verified.",
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": [
+            "marksmanship",
+            "beast mastery",
+            "beastmastery"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Faerie Fire",
+      "kind": "debuff",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "druid"
+        }
+      ],
+      "note": "All druids learn this, including feral. Retain separate scoring from major armor reduction and Recklessness; exact current raid stacking and effectiveness not independently tested.",
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": [
+            "marksmanship",
+            "beast mastery",
+            "beastmastery"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Curse of the Elements",
+      "kind": "debuff",
+      "weight": 3,
+      "providers": [
+        {
+          "class": "warlock"
+        }
+      ],
+      "note": "Shared resist/damage debuff covers all magic schools; each warlock can maintain one curse per target.",
+      "benefits": [
+        {
+          "class": "mage",
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "warlock",
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "priest",
+          "spec": "shadow",
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": "balance",
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "shaman",
+          "spec": "elemental",
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "paladin",
+          "spec": "protection",
+          "role": "tank",
+          "value": 3
+        },
+        {
+          "class": "paladin",
+          "spec": "retribution",
+          "role": "dps",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "role": "dps",
+          "value": 2
+        },
+        {
+          "class": "hunter",
+          "role": "dps",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Curse of Recklessness",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "warlock"
+        }
+      ],
+      "needs_count": 2,
+      "note": "Additional armor reduction; assumes a second warlock is available to maintain it alongside Elements. Live armor mechanics not independently tested.",
+      "benefits": [
+        {
+          "class": "warrior",
+          "value": 4
+        },
+        {
+          "class": "rogue",
+          "value": 4
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "feral",
+            "guardian"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": [
+            "marksmanship",
+            "beast mastery",
+            "beastmastery"
+          ],
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "spec": [
+            "protection",
+            "retribution"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Hunter's Mark",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "hunter"
+        }
+      ],
+      "note": "Raid benefit is ranged attack power, mainly for hunters; one copy is enough.",
+      "benefits": [
+        {
+          "class": "hunter",
+          "spec": [
+            "marksmanship",
+            "beast mastery",
+            "beastmastery"
+          ],
+          "role": "dps",
+          "value": 4
+        },
+        {
+          "class": "hunter",
+          "spec": "survival",
+          "role": "dps",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Judgement of Wisdom",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "note": "One persistent Judgement per paladin per target. Default priority Wisdom, then Light, then Crusader. Sustained uptime depends on melee refresh; assumed available across specs.",
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 4
+        },
+        {
+          "class": "mage",
+          "value": 3
+        },
+        {
+          "class": "warlock",
+          "value": 3
+        },
+        {
+          "class": "priest",
+          "value": 3
+        },
+        {
+          "class": "druid",
+          "spec": "balance",
+          "value": 3
+        },
+        {
+          "class": "shaman",
+          "spec": "elemental",
+          "value": 3
+        },
+        {
+          "class": "paladin",
+          "value": 2
+        },
+        {
+          "class": "hunter",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": "enhancement",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Judgement of Light",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "needs_count": 2,
+      "note": "Second paladin keeps this alongside Wisdom; close-range attack uptime may matter.",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 4
+        },
+        {
+          "dps_style": "melee",
+          "value": 3
+        },
+        {
+          "dps_style": "ranged",
+          "value": 2
+        },
+        {
+          "role": "healer",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Judgement of the Crusader",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "needs_count": 3,
+      "note": "Third paladin keeps this alongside Wisdom and Light. Benefits Holy damage, so keep low weight.",
+      "benefits": [
+        {
+          "class": "paladin",
+          "spec": [
+            "retribution",
+            "protection"
+          ],
+          "value": 4
+        },
+        {
+          "class": "priest",
+          "role": "dps",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Demoralizing Shout / Roar / Vindication",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "warrior"
+        },
+        {
+          "class": "druid",
+          "spec": "feral",
+          "role": "tank"
+        },
+        {
+          "class": "paladin",
+          "spec": "retribution"
+        }
+      ],
+      "note": "Conservative single coverage category for similar enemy attack-power debuffs. Roar requires Bear Form, so only credit feral tanks for reliable uptime; assume Retribution takes Vindication. Pet-dependent equivalents not counted.",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 4
+        },
+        {
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "Thunder Clap",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "warrior"
+        }
+      ],
+      "note": "Warrior attack-speed reduction; baseline ability, including DPS warriors capable of using the required stance.",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 4
+        },
+        {
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "Insect Swarm / Scorpid Sting",
+      "kind": "debuff",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "druid",
+          "spec": "balance"
+        },
+        {
+          "class": "hunter"
+        }
+      ],
+      "note": "Enemy hit reduction; conservatively count one shared mitigation benefit, not two. Forever community hunter mechanics documentation reports non-stacking; not personally tested.",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 4
+        },
+        {
+          "value": 3
+        }
+      ]
+    }
+  ],
+  "group_buffs": [
+    {
+      "name": "Mana Spring Totem",
+      "weight": 4,
+      "providers": [
+        {
+          "class": "shaman"
+        }
+      ],
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 3
+        },
+        {
+          "class": "mage",
+          "value": 2
+        },
+        {
+          "class": "warlock",
+          "value": 2
+        },
+        {
+          "class": "priest",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": [
+            "elemental",
+            "restoration"
+          ],
+          "value": 2
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "balance",
+            "restoration"
+          ],
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "value": 1
+        },
+        {
+          "class": "hunter",
+          "value": 1
+        }
+      ],
+      "note": "Sustained water totem; party-only. Competes with Healing Stream for one water slot per shaman. Values are relative mana-benefit estimates.",
+      "slot": "shaman_water"
+    },
+    {
+      "name": "Blood Pact (Imp)",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "warlock"
+        }
+      ],
+      "benefits": [
+        {
+          "value": 1
+        }
+      ],
+      "note": "Party stamina buff. Assumes an Imp is used rather than another pet; actual pet choice is not captured by signup."
+    },
+    {
+      "name": "Devotion Aura",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "slot": "paladin_aura",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 3
+        },
+        {
+          "value": 1
+        }
+      ],
+      "note": "Armor. Each paladin can run only one aura at a time."
+    },
+    {
+      "name": "Concentration Aura",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "slot": "paladin_aura",
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 2
+        },
+        {
+          "class": "mage",
+          "value": 2
+        },
+        {
+          "class": "warlock",
+          "value": 2
+        },
+        {
+          "class": "priest",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "Retribution Aura",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "paladin"
+        }
+      ],
+      "slot": "paladin_aura",
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "Healing Stream Totem",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "shaman"
+        }
+      ],
+      "slot": "shaman_water",
+      "benefits": [
+        {
+          "value": 1
+        }
+      ],
+      "note": "Sustained party healing; uses same water slot as Mana Spring. Low value reflects weak baseline throughput."
+    },
+    {
+      "name": "Mana Tide Totem (cooldown)",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "shaman",
+          "spec": "restoration"
+        }
+      ],
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 3
+        },
+        {
+          "class": "mage",
+          "value": 2
+        },
+        {
+          "class": "warlock",
+          "value": 2
+        },
+        {
+          "class": "priest",
+          "value": 2
+        },
+        {
+          "class": "shaman",
+          "spec": [
+            "elemental",
+            "restoration"
+          ],
+          "value": 2
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "balance",
+            "restoration"
+          ],
+          "value": 2
+        },
+        {
+          "class": "paladin",
+          "value": 1
+        },
+        {
+          "class": "hunter",
+          "value": 1
+        }
+      ],
+      "note": "Temporary party mana cooldown. Replaces other water totem during use; scored separately as periodic utility, not a simultaneous sustained effect."
+    },
+    {
+      "name": "Vampiric Embrace",
+      "weight": 1,
+      "providers": [
+        {
+          "class": "priest",
+          "spec": "shadow"
+        }
+      ],
+      "benefits": [
+        {
+          "role": "tank",
+          "value": 2
+        },
+        {
+          "value": 1
+        }
+      ],
+      "note": "Party healing from shadow priest damage. Assumes talented and maintained; tank benefit is a planning heuristic."
+    },
+    {
+      "name": "Dark Inspiration",
+      "weight": 2,
+      "providers": [
+        {
+          "class": "priest",
+          "spec": "shadow"
+        }
+      ],
+      "benefits": [
+        {
+          "role": "healer",
+          "value": 3
+        },
+        {
+          "class": "mage",
+          "value": 2
+        },
+        {
+          "class": "priest",
+          "value": 2
+        },
+        {
+          "class": "druid",
+          "spec": [
+            "balance",
+            "restoration"
+          ],
+          "value": 2
+        },
+        {
+          "class": "warlock",
+          "value": 1
+        },
+        {
+          "class": "shaman",
+          "spec": [
+            "elemental",
+            "restoration"
+          ],
+          "value": 1
+        }
+      ],
+      "note": "Shadow talent grants party Spirit when Mind Blast or a full Mind Flay triggers it. Values are a heuristic for spirit users, not measured effective regen."
+    }
+  ],
+  "_audit_sources": [
+    "https://us.forums.blizzard.com/en/wow/t/wow-forever-beta-development-notes-%E2%80%93-updated-november-2/2360696/9",
+    "https://www.bluetracker.gg/wow/topic/us-en/2360696-wow-forever-beta-development-notes-updated-november-2/",
+    "https://www.forevercraft.app/raid-comp",
+    "https://kovarel.com/wow-forever/tools/raid-planner",
+    "https://wowfdb.com/classes/priest/spells/",
+    "https://www.wowhead.com/forever/spell=16387/flametongue-totem",
+    "https://wowfdb.com/classes/shaman/utility/",
+    "https://github-wiki-see.page/m/classic-hunter/forever-hunter/wiki/Ability-Mechanics",
+    "https://www.wowhead.com/ptr/news/players-reporting-that-sunder-armor-effects-dont-work-in-wow-forever-dungeons-383969"
+  ],
+  "_raid_scoring_note": "Raid-wide benefits are heuristic relative beneficiary values (0–4; first matching rule wins), evaluated on the actually assigned role/spec. Each covered buff awards floor(buff_base * weight * total benefit / (4 * raid capacity)). A fully relevant full roster preserves the old maximum points; unfilled seats and irrelevant roles earn no benefit. Coverage provider requirements remain unchanged. These are not simulated DPS or fight-specific rankings."
+}
