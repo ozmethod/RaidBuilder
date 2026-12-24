@@ -58,7 +58,6 @@
   },
   "group_size": 5,
   "raid_helper": {
-    "events": [],
     "tentative": "include",
     "overrides": {},
     "spec_overrides": {},
