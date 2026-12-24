@@ -6,7 +6,14 @@ from tkinter import font, ttk
 from raid_discord import CLASS_COLORS
 from raid_editor import LOCKED_BENCH_GROUP, RosterEditor
 from raid_editor_ui import RosterEditorDialog, move_with_confirmation
-from raid_gui_layout import fit_window, pin_footer, scroll_text, scrollable_form, wrap_label
+from raid_gui_layout import (
+    fill_work_area,
+    fit_window,
+    pin_footer,
+    scroll_text,
+    scrollable_form,
+    wrap_label,
+)
 
 BG = "#111c29"
 RAID = "#1b2b3c"
@@ -149,9 +156,11 @@ def rounded(canvas, x1, y1, x2, y2, r=8, **kwargs):
 class VisualRosterEditorDialog(RosterEditorDialog):
     """Primary editor; shared role, scoring, undo and apply methods are inherited."""
 
-    def __init__(self, app):
+    def __init__(self, app, proposal=None, base=None):
         self.app = app
-        self.editor = RosterEditor(app.result, app.last_successful_request)
+        self.base = base
+        self.editor = RosterEditor(*(base or (app.result, app.last_successful_request)))
+        self.import_report = self.load_proposal(proposal)
         self.window = tk.Toplevel(app.root)
         self.window.title("Edit raid rosters")
         fit_window(self.window, (1450, 900), (850, 520))
@@ -261,12 +270,16 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             buttons, text="Apply changes", style="Accent.TButton", command=self.apply
         )
         self.apply_btn.pack(side="right")
+        ttk.Button(buttons, text="Save proposal…", command=self.save_proposal).pack(
+            side="right", padx=8
+        )
         ttk.Button(buttons, text="Discard / close", command=self.window.destroy).pack(
             side="right", padx=8
         )
         pin_footer(buttons, body, status)
         self.window.bind("<Control-z>", lambda _: self.undo())
         self.refresh()
+        self.announce_import()
 
     def toggle_maximize(self):
         """Keep the modal owner and provide an explicit maximize/restore action."""
@@ -278,6 +291,9 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             self.maximize_btn.configure(text="Maximize window")
             return
         self.restore_geometry = w.geometry()
+        if fill_work_area(w):  # explicit size: the native state can cover the taskbar
+            self.maximize_btn.configure(text="Restore window")
+            return
         # Windows supports the zoomed state even for a modal Toplevel on
         # many window managers. Fall back to a screen-sized client area
         # where that native state is unavailable.
@@ -572,7 +588,8 @@ class VisualRosterEditorDialog(RosterEditorDialog):
         self.warning.configure(state="normal")
         self.warning.delete("1.0", "end")
         self.warning.insert(
-            "1.0", "\n".join(ed.current["warnings"]) or "No role shortages or raids below 90% fill."
+            "1.0",
+            "\n".join(ed.current["warnings"]) or "No role shortages or raids that are not full.",
         )
         self.warning.configure(state="disabled")
         self.undo_btn.configure(state="normal" if ed.history else "disabled")

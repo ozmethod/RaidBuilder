@@ -34,9 +34,6 @@ POINT_LABELS = {
     "healer_class_diversity": "Healer diversity",
 }
 
-# Backwards-compatible alias; the solver and editor use the same exact evaluator.
-party_effects = rb.party_effects
-
 
 class AssignmentConflict(ValueError):
     """A proposed move needs explicit approval to remove other assignments."""
@@ -108,6 +105,8 @@ class RosterEditor:
         self.active = set()
         self.layout = {}
         self.gsize = self.cfg.get("group_size", 5)
+        # A signups-only result has no schedule yet; a team proposal supplies the raids.
+        signups_only = bool(result.get("signups_only"))
         for roster in result["rosters"]:
             if roster["cancelled"]:
                 continue
@@ -122,10 +121,65 @@ class RosterEditor:
                 ]
         self.original_layout = deepcopy(self.layout)
         self.history = []
-        self.validate(
-            self.layout,
-            approved_unsigned={tuple(key) for key in result.get("manual_unsigned_overrides", [])},
-        )
+        # shared proposal this draft was imported from (kept through Apply and re-saves)
+        self.team_parent = (result.get("team_source") or {}).get("proposal")
+        self.signups_only = signups_only
+        self.accept_unopened(self.layout)
+        if not signups_only:
+            self.validate(
+                self.layout,
+                approved_unsigned={
+                    tuple(key) for key in result.get("manual_unsigned_overrides", [])
+                },
+            )
+        self.baseline = self.evaluate(self.layout)
+        self.current = self.baseline
+
+    def viable_unopened(self, layout):
+        """Raids that are not open although unassigned signups could fill them."""
+        pools = self.free_pools(layout)
+        return {
+            (n, rid)
+            for n in self.cfg["nights"]
+            for rid, rc in self.instances.items()
+            if (n, rid) not in self.active
+            and viability.pool_can_fill(
+                [p.allowed_roles() for p in pools[n, rc["raid_type"]]], rc, rc["run"]
+            )
+        }
+
+    def accept_unopened(self, layout):
+        """Take a starting roster as it is, even if newer signups could open more raids.
+
+        Manual edits may not create that situation, but a roster that begins with it
+        (for example a team roster from before those signups) must stay usable.
+        """
+        self.accepted_unopened = self.viable_unopened(layout)
+
+    def unopened_notices(self, layout):
+        return [
+            f"{self.cfg['nights'][n]} / {self.instances[rid]['name']}: the current signups could "
+            "fill this raid too. Rebuild the schedule to add it."
+            for n, rid in sorted(self.accepted_unopened & self.viable_unopened(layout))
+        ]
+
+    @contextlib.contextmanager
+    def trial_structure(self, layout, active):
+        """Judge drafts against another set of raids, then restore this editor's own."""
+        saved = self.active, self.original_layout
+        self.active, self.original_layout = set(active), layout
+        try:
+            yield
+        finally:
+            self.active, self.original_layout = saved
+
+    def adopt(self, layout, active):
+        """Start over from a roster that opens different raids (a team proposal)."""
+        self.active = set(active)
+        self.original_layout = deepcopy(layout)
+        self.layout = deepcopy(layout)
+        self.history = []
+        self.accept_unopened(layout)
         self.baseline = self.evaluate(self.layout)
         self.current = self.baseline
 
@@ -347,8 +401,11 @@ class RosterEditor:
             self.current = self.evaluate(self.layout)
 
     def reset(self):
+        # Going back to the starting roster is always allowed, even when that
+        # starting roster is an unfinished team proposal.
         self.commit(
             deepcopy(self.original_layout),
+            allow_draft=True,
             approved_unsigned=self.unsigned_assignments(self.original_layout),
         )
 
@@ -409,17 +466,10 @@ class RosterEditor:
                     issues.append(
                         f"{self.cfg['nights'][n]}: Earlier 10-man groups must remain full while later groups are open."
                     )
-        pools = self.free_pools(layout)
-        for n in self.cfg["nights"]:
-            for rid, rc in self.instances.items():
-                if (n, rid) not in self.active and viability.pool_can_fill(
-                    [p.allowed_roles() for p in pools[n, rc["raid_type"]]],
-                    rc,
-                    rc["run"],
-                ):
-                    issues.append(
-                        f"{self.cfg['nights'][n]} / {rc['name']}: This move would make an unopened raid role-viable. Rebuild the schedule instead."
-                    )
+        issues.extend(
+            f"{self.cfg['nights'][n]} / {self.instances[rid]['name']}: This move would make an unopened raid role-viable. Rebuild the schedule instead."
+            for n, rid in sorted(self.viable_unopened(layout) - self.accepted_unopened)
+        )
         return issues
 
     def free_counts(self, layout):
@@ -454,7 +504,7 @@ class RosterEditor:
             members = [(self.profile(pid, party), role) for pid, role in rows]
             slots[n, rid].extend(members)
             groups[n, rid][g] = members
-            value, active = party_effects(members, self.gbuffs, w["group_buff_base"])
+            value, active = rb.party_effects(members, self.gbuffs, w["group_buff_base"])
             group_buffs[n, rid, g] = active
             points["group_buff_base"] += value
             mix = rb.dps_mix(members)
@@ -501,7 +551,7 @@ class RosterEditor:
                     points[role + "_class_diversity"] -= w.get(
                         role + "_class_diversity", 80 if role == "tank" else 40
                     ) * sum(c * (c - 1) // 2 for c in cls.values())
-            if len(members) < viability.threshold(rc):
+            if len(members) < rc["size"]:
                 warnings.append(
                     f"{self.cfg['nights'][n]} / {rc['name']}: only {len(members)}/{rc['size']} seats."
                 )
@@ -552,18 +602,25 @@ class RosterEditor:
         return dict(
             score=sum(points.values()),
             points=points,
-            warnings=warnings + self.unsigned_warnings(layout) + structural,
+            warnings=warnings
+            + self.unsigned_warnings(layout)
+            + structural
+            + self.unopened_notices(layout),
             structural_warnings=structural,
             raw=raw,
         )
 
-    def result(self):
-        """Rebuild every view and export from the same edited draft."""
+    def result(self, headline=None):
+        """Rebuild every view and export from the same edited draft.
+
+        headline replaces the "manually edited" score comparison in the report, for a
+        roster that was loaded as a whole (a team proposal) rather than edited by hand.
+        """
         raw = self.current["raw"]
         for n, rid in self.active:
             if not viability.ready(raw["slots"].get((n, rid), []), self.instances[rid]):
                 raise ValueError(
-                    "Incomplete roster: restore required roles and minimum seats before applying. Add PUGs or rebuild if necessary."
+                    "Incomplete roster: every seat must be filled and every required role covered before applying. Add PUGs or rebuild if necessary."
                 )
         self.validate(self.layout)
         unsigned_warnings = self.unsigned_warnings(self.layout)
@@ -573,15 +630,21 @@ class RosterEditor:
         ] + unsigned_warnings
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            print("MANUALLY EDITED SCHEDULE — not solver-certified optimal")
-            print(f"Recalculated original score: {self.baseline['score']:,}")
-            print(
-                f"Edited score: {self.current['score']:,} ({self.current['score'] - self.baseline['score']:+,})"
-            )
-            for k, label in POINT_LABELS.items():
-                before = self.baseline["points"][k]
-                after = self.current["points"][k]
-                print(f"  {label}: {after:,} ({after - before:+,})")
+            if headline:
+                print(headline)
+                print(f"Score: {self.current['score']:,}")
+                for k, label in POINT_LABELS.items():
+                    print(f"  {label}: {self.current['points'][k]:,}")
+            else:
+                print("MANUALLY EDITED SCHEDULE — not solver-certified optimal")
+                print(f"Recalculated original score: {self.baseline['score']:,}")
+                print(
+                    f"Edited score: {self.current['score']:,} ({self.current['score'] - self.baseline['score']:+,})"
+                )
+                for k, label in POINT_LABELS.items():
+                    before = self.baseline["points"][k]
+                    after = self.current["points"][k]
+                    print(f"  {label}: {after:,} ({after - before:+,})")
             for line in self.original.get("summary", []):
                 print(line)
             for line in warnings:
@@ -617,6 +680,7 @@ class RosterEditor:
             manual_edit=True,
             manual_unsigned_overrides=sorted(self.unsigned_assignments(self.layout)),
             manual_unsigned_warnings=unsigned_warnings,
+            team_source=self.original.get("team_source"),
             manual_score=self.current["score"],
             manual_breakdown=self.current["points"],
         )

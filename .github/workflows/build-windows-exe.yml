@@ -1,0 +1,32 @@
+name: Build Windows EXE
+
+# Run it from the repository's Actions tab ("Run workflow"), or push a tag like v1.0.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r tools/requirements.txt -r tools/requirements-build.txt
+      - name: Build the single-file program
+        run: python -m PyInstaller --noconfirm --clean --workpath build_exe --distpath dist tools/raid_builder.spec
+      - name: Self-test the finished program
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\Raid_Builder.exe -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path dist\selftest_result.txt) { Get-Content dist\selftest_result.txt }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed" }
+          Remove-Item dist\selftest_result.txt -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Raid_Builder_windows
+          path: dist/Raid_Builder.exe
+          if-no-files-found: error

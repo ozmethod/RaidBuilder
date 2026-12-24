@@ -4,7 +4,7 @@ import tkinter as tk
 from copy import deepcopy
 from tkinter import messagebox, ttk
 
-from player_profiles import SPEC_OPTIONS, active_sources
+from player_profiles import SOURCE, SPEC_OPTIONS
 from raid_gui_layout import (
     fit_window,
     pin_footer,
@@ -13,12 +13,6 @@ from raid_gui_layout import (
     scrollable_form,
     wrap_label,
 )
-
-SOURCE_LABELS = {"raid-helper": "Raid-Helper", "csv": "CSV", "demo": "Demo"}
-
-
-def active_source_labels():
-    return {source: SOURCE_LABELS[source] for source in active_sources()}
 
 
 class ProfilesDialog:
@@ -58,29 +52,17 @@ class ProfilesDialog:
         self.search = tk.StringVar()
         ttk.Entry(filters, textvariable=self.search, width=8).grid(row=0, column=0, sticky="ew")
         filters.columnconfigure(0, weight=1)
-        self.source = tk.StringVar(value="All sources")
-        source_filter = ttk.Combobox(
-            filters,
-            textvariable=self.source,
-            state="readonly",
-            values=["All sources", *active_source_labels().values()],
-            width=13,
-        )
-        if len(active_sources()) > 1:
-            source_filter.grid(row=0, column=1, sticky="e", padx=(5, 0))
         table, self.tree = scroll_tree(
-            left, columns=("Source", "Priority"), show="tree headings", selectmode="browse"
+            left, columns=("Priority",), show="tree headings", selectmode="browse"
         )
         for col, title, w in [
             ("#0", "Player", 145),
-            ("Source", "Source", 90),
             ("Priority", "Priority", 70),
         ]:
             self.tree.heading(col, text=title)
             self.tree.column(col, width=w, minwidth=55, stretch=False)
         table.pack(fill="both", expand=True, pady=7)
         self.search.trace_add("write", lambda *_: self.refresh())
-        self.source.trace_add("write", lambda *_: self.refresh())
         self.tree.bind("<<TreeviewSelect>>", self.select)
         self.title = tk.StringVar(value="Select a player")
         ttk.Label(
@@ -179,44 +161,21 @@ class ProfilesDialog:
         self.items = {}
         self.tree.delete(*self.tree.get_children())
         q = self.search.get().casefold()
-        source = self.source.get()
         wanted = None
-        for s in active_sources():
-            if source != "All sources" and source != SOURCE_LABELS[s]:
+        for uid, p in sorted(
+            self.store.data[SOURCE].items(),
+            key=lambda v: ((v[1].get("label") or v[1].get("last_name") or v[0]).casefold(), v[0]),
+        ):
+            name = p.get("label") or p.get("last_name") or uid
+            low = p.get("low_priority", False)
+            text = [name, uid, p.get("last_name", ""), *p.get("aliases", [])]
+            text.append("low priority" if low else "normal priority")
+            if q not in " ".join(text).casefold():
                 continue
-            for uid, p in sorted(
-                self.store.data[s].items(),
-                key=lambda v: (
-                    (v[1].get("label") or v[1].get("last_name") or v[0]).casefold(),
-                    v[0],
-                ),
-            ):
-                name = p.get("label") or p.get("last_name") or uid
-                if (
-                    q
-                    not in " ".join(
-                        [
-                            name,
-                            uid,
-                            p.get("last_name", ""),
-                            "low priority" if p.get("low_priority", False) else "normal priority",
-                            *p.get("aliases", []),
-                        ]
-                    ).casefold()
-                ):
-                    continue
-                i = self.tree.insert(
-                    "",
-                    "end",
-                    text=name,
-                    values=(
-                        SOURCE_LABELS[s],
-                        "Low" if p.get("low_priority", False) else "Normal",
-                    ),
-                )
-                self.items[i] = (s, uid)
-                if (s, uid) == target:
-                    wanted = i
+            i = self.tree.insert("", "end", text=name, values=("Low" if low else "Normal",))
+            self.items[i] = (SOURCE, uid)
+            if (SOURCE, uid) == target:
+                wanted = i
         if wanted:
             self.tree.selection_set(wanted)
             self.tree.see(wanted)
@@ -255,7 +214,7 @@ class ProfilesDialog:
         source, uid = key
         p = self.store.data[source][uid]
         self.title.set(p.get("last_name") or uid)
-        self.identity.set(f"{SOURCE_LABELS[source]} • ID: {uid}")
+        self.identity.set(f"Discord ID: {uid}")
         self.label.set(p.get("label", ""))
         self.low_priority.set(p.get("low_priority", False))
         self.priority_check.configure(state="normal")
@@ -290,7 +249,7 @@ class ProfilesDialog:
         self.parses.delete("1.0", "end")
         self.parses.insert(
             "1.0",
-            "\n".join(lines) if lines else "No linked parses. Use Warcraft Logs parses… on Setup.",
+            "\n".join(lines) if lines else "No linked parses. Use Warcraft Logs parses… in Player Management.",
         )
         self.parses.configure(state="disabled")
         self.confirmed = deepcopy(p.get("confirmed", {}))

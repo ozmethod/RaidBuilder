@@ -1,5 +1,6 @@
 """Shared window sizing and scrollable form layouts for Tkinter."""
 
+import os
 import tkinter as tk
 from tkinter import ttk
 
@@ -75,12 +76,105 @@ def window_dimensions(screen, preferred, minimum, margins=(60, 100)):
     return size, mins
 
 
+def monitor_work_area(window):
+    """(left, top, width, height) of the monitor that shows `window`, without the taskbar.
+
+    Only Windows can answer this; elsewhere (or on any failure) it returns None.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [
+                ("size", wintypes.DWORD),
+                ("monitor", wintypes.RECT),
+                ("work", wintypes.RECT),
+                ("flags", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+        window.update_idletasks()
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        info = MonitorInfo()
+        info.size = ctypes.sizeof(MonitorInfo)
+        if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return None
+        work = info.work
+        return work.left, work.top, work.right - work.left, work.bottom - work.top
+    except (AttributeError, OSError, tk.TclError, ValueError):
+        return None
+
+
+def place_window(size, monitor, anchor=None):
+    """Top-left corner for a window of `size`, kept fully inside `monitor`.
+
+    The window is centred over `anchor` (left, top, width, height) when there is
+    one, otherwise on the monitor. Both are (left, top, width, height) rectangles.
+    """
+    left, top, mon_w, mon_h = monitor
+    w, h = size
+    if anchor:
+        cx, cy = anchor[0] + anchor[2] // 2, anchor[1] + anchor[3] // 2
+    else:
+        cx, cy = left + mon_w // 2, top + mon_h // 2
+    x = min(max(cx - w // 2, left), max(left, left + mon_w - w))
+    y = min(max(cy - h // 2, top), max(top, top + mon_h - h))
+    return x, y
+
+
 def fit_window(window, preferred, minimum):
-    screen = (window.winfo_screenwidth(), window.winfo_screenheight())
-    (w, h), (mw, mh) = window_dimensions(screen, preferred, minimum)
+    """Size a window for the screen it will appear on and open it over its owner.
+
+    Pop-ups appear on the monitor that holds the window they came from, not
+    always on the main monitor.
+    """
+    owner = None
+    master = window.master
+    if master is not None:
+        owner = master.winfo_toplevel()
+        try:
+            if not owner.winfo_viewable() or owner.state() == "iconic":
+                owner = None
+        except tk.TclError:
+            owner = None
+    monitor = monitor_work_area(owner or window)
+    if monitor is None:
+        monitor = (0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+    (w, h), (mw, mh) = window_dimensions(monitor[2:], preferred, minimum)
     window.minsize(mw, mh)
-    # Account for the title bar and taskbar and keep the initial window on screen.
-    window.geometry(f"{w}x{h}+{max(0, (screen[0] - w) // 2)}+{max(0, (screen[1] - h - 60) // 2)}")
+    anchor = (
+        (owner.winfo_rootx(), owner.winfo_rooty(), owner.winfo_width(), owner.winfo_height())
+        if owner is not None
+        else None
+    )
+    x, y = place_window((w, h), monitor, anchor)
+    window.geometry(f"{w}x{h}+{x}+{y}")
+
+
+def fill_work_area(window):
+    """Size a window to the usable area of its monitor, leaving the taskbar visible.
+
+    Windows can draw a pop-up's native maximized state over the taskbar, hiding
+    its bottom row of buttons, so the size is set explicitly instead. The window
+    frame (title bar and borders) is allowed for. Returns False when the monitor's
+    usable area cannot be found (not Windows), so the caller can maximize normally.
+    """
+    area = monitor_work_area(window)
+    if area is None:
+        return False
+    window.update_idletasks()
+    left, top, width, height = area
+    border = max(0, window.winfo_rootx() - window.winfo_x())
+    title = max(0, window.winfo_rooty() - window.winfo_y())
+    window.geometry(f"{max(1, width - 2 * border)}x{max(1, height - title - border)}+{left}+{top}")
+    return True
 
 
 def wrap_label(label, limit=None):

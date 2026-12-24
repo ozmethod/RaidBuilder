@@ -1,22 +1,18 @@
-#!/usr/bin/env python3
-"""
-Raid Group Builder - Stage 1 (logic only, prints results).
+"""Raid scheduler: signup rules, scoring, the optimizer passes and the text report.
 
-Usage:
-    python raid_builder.py --raid-helper <event id or url> [...]     (up to one per night/raid)
-    python raid_builder.py                                           (uses raid_helper.events in config.json)
+Used by the solver process (raid_gui_worker) and the roster editor.
 
-Legacy internal row fields:
+Signup row fields:
     player, character, class, spec, role, n1_10, n1_20, n2_10, n2_20
   role: tank | healer | dps
-  sheet columns: "yes" (signed up), "ABSENT" (unavailable for this raid), or blank.
+  raid columns: "yes" (signed up), "ABSENT" (unavailable for this raid), or blank.
 
-Rules (see README comments in code):
+Rules:
   * One raid per player per night.
   * One completion of each raid type per player per week.
   * 10-player raids may have multiple rosters per night; every earlier
     roster must be full before another opens. All share one lockout.
-  * Scheduled raids require 90% fill and every minimum role; activation is
+  * Scheduled raids require every seat filled and every minimum role; activation is
     mandatory if distinct non-conflicting signups can meet these requirements.
   * Availability is raid-specific. A valid signup wins over an ABSENT mark
     on another raid sheet that night; the conflict is reported. Blank or
@@ -35,10 +31,7 @@ Rules (see README comments in code):
     bonus per player assigned to both raid types; also optimize buffs and roles.
 """
 
-import argparse
-import json
 import math
-import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -49,7 +42,7 @@ from itertools import combinations
 import raid_parse as parse
 import raid_viability as viability
 from ortools.sat.python import cp_model
-from raid_attendance import load_rotation_credits, rotation_awards, rotation_weights
+from raid_attendance import rotation_awards, rotation_weights
 from raid_signup_profiles import (
     ABSENT,
     ROLE_ALIASES,
@@ -57,7 +50,6 @@ from raid_signup_profiles import (
     SIGNUP_WEIGHTS,
     canonical_spec,
     normalize_hunter_profiles,
-    read_signup_csv,
 )
 from raid_solver_settings import solver_worker_count
 
@@ -188,9 +180,6 @@ class Player:
 
     def signup_state(self, night, raid_type):
         return self.signup_states.get((night, raid_type), "")
-
-    def confirmed_signup(self, night, raid_type):
-        return self.signup_state(night, raid_type) == "available"
 
     def signup_bonus(self, night, raid_type, weights):
         state = self.signup_state(night, raid_type)
@@ -635,14 +624,11 @@ class ImprovementTracker:
         self.anchor_time = None
         self.best_score = None
 
-    def observe(self, score, elapsed, roles_filled):
-        # Do not stop early while the best solution has missing roles.
+    def observe(self, score, elapsed):
         if self.best_score is not None and score < self.best_score:
             return
         self.best_score = score
-        if not roles_filled:
-            self.anchor_score = self.anchor_time = None
-        elif self.anchor_score is None or score >= self.anchor_score + self.minimum_points:
+        if self.anchor_score is None or score >= self.anchor_score + self.minimum_points:
             self.anchor_score, self.anchor_time = score, elapsed
 
     def stalled(self, elapsed):
@@ -654,23 +640,17 @@ class ImprovementTracker:
 
 
 class ProgressCallback(cp_model.CpSolverSolutionCallback):
-    def __init__(self, tracker, shortfalls, start, lock):
+    def __init__(self, tracker, start, lock):
         super().__init__()
-        self.tracker, self.shortfalls, self.start, self.lock = (
-            tracker,
-            shortfalls,
-            start,
-            lock,
-        )
+        self.tracker, self.start, self.lock = tracker, start, lock
 
     def on_solution_callback(self):
         score = self.objective_value
-        roles_filled = not any(self.value(v) for v in self.shortfalls)
         with self.lock:
-            self.tracker.observe(score, time.monotonic() - self.start, roles_filled)
+            self.tracker.observe(score, time.monotonic() - self.start)
 
 
-def solve_with_progress(solver, model, settings, shortfalls):
+def solve_with_progress(solver, model, settings):
     """Stop asynchronous search on a plateau, including periods with no callbacks."""
     early = settings.get("early_stop", {})
     start = time.monotonic()
@@ -684,7 +664,7 @@ def solve_with_progress(solver, model, settings, shortfalls):
     done = threading.Event()
     lock = threading.Lock()
     stopped = threading.Event()
-    cb = ProgressCallback(tracker, list(shortfalls), start, lock)
+    cb = ProgressCallback(tracker, start, lock)
 
     def watch():
         # Callback-only checking misses long periods without new incumbents.
@@ -788,7 +768,7 @@ def solve_once(
             free_signups[(n, r)] = free
             free_role_pool[(n, r)] = role_pool
 
-    shortfalls, raid_active, totals = {}, {}, {}
+    raid_active, totals = {}, {}
     raid_buff_terms = defaultdict(list)
     for n in nights:
         for r, rc in raids.items():
@@ -797,17 +777,13 @@ def solve_once(
             totals[(n, r)] = total
             active = m.NewBoolVar(f"active_{n}_{r}")
             raid_active[(n, r)] = active
-            m.Add(total <= rc["size"] * active)
+            m.Add(total == rc["size"] * active)  # a raid runs full or not at all
 
             raid_type, run = rc["raid_type"], rc["run"]
-            threshold = viability.threshold(rc)
-            m.Add(total >= threshold * active)
             if run > 1:
                 previous = by_type[raid_type][run - 2]
-                # An additional roster may open only when all previous
-                # rosters are full (the chain enforces this transitively).
-                m.Add(totals[(n, previous)] == rc["size"]).OnlyEnforceIf(active)
-                m.Add(total >= 1).OnlyEnforceIf(active)
+                # An additional roster may open only after all previous ones.
+                m.AddImplication(active, raid_active[(n, previous)])
             # Require activation only if a distinct-player role matching
             # can fill previous rosters and the next viable roster.
             viability.enforce_if_viable(
@@ -860,8 +836,6 @@ def solve_once(
                 ("dps", "min_dps"),
             ):
                 m.Add(cnt[role] >= rc[key] * active)
-                # Keep zero-valued shortage variables for progress/result compatibility.
-                shortfalls[(n, r, role)] = m.NewConstant(0)
             viability.enforce_minimum_role_changes(m, entries, rc, cnt, f"{n}_{r}")
             # buff / debuff coverage
             for bi, b in enumerate(buffs):
@@ -1013,8 +987,6 @@ def solve_once(
                     for b in buffs
                 )
                 m.Add(sum(raid_buff_terms[slot]) >= old_buff - budget)
-        for key, var in shortfalls.items():
-            m.Add(var <= baseline["short"].get(key, 0))
         old_signup_priority = sum(
             p.signup_bonus(n, raids[r]["raid_type"], W)
             for (n, r), members in baseline["slots"].items()
@@ -1067,7 +1039,7 @@ def solve_once(
         solver.parameters.absolute_gap_limit = 0
         status, stalled = solver.Solve(m), False
     else:
-        status, stalled = solve_with_progress(solver, m, cfg["solver"], shortfalls.values())
+        status, stalled = solve_with_progress(solver, m, cfg["solver"])
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         if baseline is not None:
             return None
@@ -1099,7 +1071,7 @@ def solve_once(
     result = {
         "optimal": optimal,
         "slots": defaultdict(list),
-        "short": {},
+        "short": {},  # scheduled raids always meet their role minimums; editor drafts may not
         "solver_stats": {
             "pass": "Relationships"
             if baseline is not None
@@ -1123,9 +1095,6 @@ def solve_once(
     for (pidx, n, r, role), v in x.items():
         if solver.Value(v):
             result["slots"][(n, r)].append((profiles[(pidx, n, r)], role))
-    for k, s in shortfalls.items():
-        if solver.Value(s):
-            result["short"][k] = solver.Value(s)
     # subgroup membership and active group buffs
     result["groups"] = {}
     result["group_buffs"] = {}
@@ -1345,7 +1314,7 @@ def incomplete_rosters(players, result, cfg):
                 free=len(pool),
                 shortages=shortages,
                 vacancies=vacancies,
-                seats_needed=max(sum(shortages.values()), viability.threshold(rc) - len(members)),
+                seats_needed=rc["size"] - len(members),
             )
     return drafts
 
@@ -1413,7 +1382,7 @@ def report(players, result, cfg, buffs, gbuffs):
                 print(f"\n### {nlabel} - {rc['name']} [INCOMPLETE — NOT SCHEDULED]")
                 missing = ", ".join(f"{v} {k}" for k, v in d["shortages"].items() if v) or "none"
                 print(
-                    f"  Proposed {len(members)}/{rc['size']} seats; {d['seats_needed']} more player(s) needed to meet role and attendance minimums; missing roles: {missing}."
+                    f"  Proposed {len(members)}/{rc['size']} seats; {d['seats_needed']} more player(s) needed to fill the raid and meet role minimums; missing roles: {missing}."
                 )
                 print("  Candidate players (not reserved; other drafts may overlap):")
                 for role in viability.ROLES:
@@ -1428,10 +1397,9 @@ def report(players, result, cfg, buffs, gbuffs):
                     print("    EMPTY — flexible seat")
                 continue
             if (n, r) in cancelled:
-                threshold = viability.threshold(rc)
                 print(f"\n### {nlabel} - {rc['name']}   [CANCELLED]")
                 print(
-                    f"  {cancelled[(n, r)]} eligible signup(s) available after other assignments; {threshold} role-qualified seats needed."
+                    f"  {cancelled[(n, r)]} eligible signup(s) available after other assignments; {rc['size']} role-qualified players needed."
                 )
                 continue
             print(f"\n### {nlabel} - {rc['name']}   [{len(lst)}/{rc['size']}]")
@@ -1587,127 +1555,3 @@ def report(players, result, cfg, buffs, gbuffs):
     missing_both = [p.char for p in want_both if p not in both]
     if missing_both:
         print("Eligible for both but did not get both: " + ", ".join(missing_both))
-
-
-def main():
-    ap = argparse.ArgumentParser(description="Build WoW raid groups from signups.")
-    import raid_signup_profiles as signup_profiles
-    from raid_paths import config_file
-
-    if signup_profiles.CSV_ENABLED:
-        ap.add_argument("signups", nargs="?", help="signups CSV (skip if using Raid-Helper)")
-    else:
-        ap.set_defaults(signups=None)
-    ap.add_argument(
-        "--raid-helper",
-        nargs="+",
-        metavar="EVENT",
-        help="Raid-Helper event ids, URLs or saved .json files "
-        "(default: raid_helper.events in config.json)",
-    )
-    ap.add_argument("--save-json", metavar="DIR", help="save the fetched Raid-Helper JSON here")
-    ap.add_argument(
-        "--tentative",
-        choices=["include", "exclude"],
-        help="count Raid-Helper 'Tentative' signups? (default: config / include)",
-    )
-    ap.add_argument(
-        "--no-cross-role",
-        action="store_true",
-        help="disable support roles learned from other eligible signups",
-    )
-    ap.add_argument(
-        "--player-profiles",
-        help="read saved preferences and offspecs from this profile JSON instead of the default local file",
-    )
-    ap.add_argument(
-        "--no-player-profiles", action="store_true", help="ignore saved player profiles"
-    )
-    ap.add_argument("--config", default=str(config_file("config.json")))
-    ap.add_argument("--buffs", default=str(config_file("buffs.json")))
-    args = ap.parse_args()
-    with open(args.config, encoding="utf-8") as f:
-        cfg = json.load(f)
-    with open(args.buffs, encoding="utf-8") as f:
-        bdata = json.load(f)
-    buffs, gbuffs = bdata["buffs"], bdata.get("group_buffs", [])
-    nights, raids = list(cfg["nights"]), list(cfg["raids"])
-
-    cross_role = cfg.get("allow_cross_role", True) and not args.no_cross_role
-    refs = args.raid_helper or (None if args.signups else cfg.get("raid_helper", {}).get("events"))
-    from player_profiles import (
-        PROFILE_PATH,
-        ProfileStore,
-        restrict_low_priority,
-        restrict_overrides,
-        restrict_relationships,
-        source_for,
-    )
-
-    source = source_for("csv" if args.signups else "events", args.signups or "")
-    try:
-        store = (
-            None if args.no_player_profiles else ProfileStore(args.player_profiles or PROFILE_PATH)
-        )
-    except (OSError, ValueError) as e:
-        sys.exit(f"Player profiles: {e}. Use --no-player-profiles to ignore the file.")
-    event_sources = {}
-    if args.signups:
-        rows = read_signup_csv(args.signups)
-    elif refs:
-        import raid_helper
-
-        if args.tentative:
-            cfg.setdefault("raid_helper", {})["tentative"] = args.tentative
-        try:
-            rows, summary, warnings = raid_helper.load_rows(
-                refs, cfg, save_dir=args.save_json, event_sources=event_sources
-            )
-        except raid_helper.RaidHelperError as e:
-            sys.exit(f"Raid-Helper error: {e}")
-        print("Loaded Raid-Helper events:")
-        print("\n".join(summary))
-        for w in warnings:
-            print(f"  warning: {w}")
-        print()
-    else:
-        sys.exit("Give --raid-helper EVENT... or set raid_helper.events in config.json")
-
-    overrides = restrict_overrides(rows, source, store.overrides(source)) if store else {}
-    low_priority = (
-        restrict_low_priority(rows, source, store.low_priority_ids(source)) if store else []
-    )
-    records = (
-        parse.restrict_records(rows, source, cfg, store.wcl_cache(source))
-        if store and parse.settings(cfg)
-        else {}
-    )
-    rotation, rotation_warning = load_rotation_credits(rows, source, event_sources, cfg)
-    if rotation_warning:
-        print(f"Warning: {rotation_warning}")
-    players = players_from_rows(
-        rows,
-        nights,
-        raids,
-        allow_cross_role=cross_role,
-        saved_offspecs=overrides,
-        low_priority_ids=low_priority,
-        parse_records=records,
-        rotation_credits=rotation,
-    )
-    print(f"Cross-role flexibility: {'enabled' if cross_role else 'disabled'}")
-    pairs = restrict_relationships(rows, source, store.relationship_pairs(source)) if store else []
-    result = solve(players, cfg, buffs, gbuffs, pairs)
-    report(players, result, cfg, buffs, gbuffs)
-    if store:
-        try:
-            store.observe(rows, source, nights, raids)
-        except (OSError, ValueError) as e:
-            print(f"Warning: could not save player profiles: {e}", file=sys.stderr)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError) as exc:
-        sys.exit(str(exc))

@@ -72,6 +72,7 @@ def week_raids(history, week):
             detail = details.get(uid, {})
             members.append(
                 {
+                    "player_id": uid,
                     "name": detail.get("name") or player_name(uid),
                     "party": detail.get("party"),
                     "role": detail.get("role", ""),
@@ -123,4 +124,51 @@ def week_raids(history, week):
                 "elsewhere": elsewhere,
             }
         )
+    return output
+
+
+def week_unrostered(history, week):
+    """Players who signed up for something this week but sit in no running raid all week.
+
+    Returns [{"name", "status", "raids"}] sorted by name. Anyone rostered in any
+    raid on any night of the week is left out, even if benched for another raid.
+    Tentative signups are ignored: someone who was only tentative is not listed.
+    """
+    snapshot = history["weeks"][week]
+    raids = running_raids(snapshot)
+    if not raids:
+        return []
+    rostered = {uid for raid in raids for uid in raid["attendee_ids"]}
+    output = []
+    for uid, person in snapshot["players"].items():
+        # A tentative signup never counts as being left out of that raid.
+        signups = [s for s in person["signups"] if str(s["status"]).casefold() != "tentative"]
+        if uid in rostered or not signups:
+            continue
+        output.append(
+            {
+                "name": person.get("name", uid),
+                "status": signups[0]["status"],
+                "raids": ", ".join(sorted({f"{s['raid_type']}-man" for s in signups})),
+            }
+        )
+    output.sort(key=lambda entry: entry["name"].casefold())
+    return output
+
+
+def week_single_raid(history, week):
+    """Players who were rostered in exactly one raid all week, with that raid.
+
+    Returns [{"name", "raid", "date"}] sorted by name.
+    """
+    seen = {}  # by player ID: two people can share a character name
+    for raid in week_raids(history, week):
+        for member in raid["members"]:
+            seen.setdefault(member["player_id"], []).append((member["name"], raid))
+    output = [
+        {"name": entries[0][0], "raid": entries[0][1]["name"], "date": entries[0][1]["date"]}
+        for entries in seen.values()
+        if len(entries) == 1
+    ]
+    output.sort(key=lambda entry: entry["name"].casefold())
     return output

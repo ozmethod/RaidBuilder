@@ -5,13 +5,14 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import traceback
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 from raid_paths import config_file
-from raid_signup_profiles import read_signup_csv, require_signup_mode
 
 AVAILABILITY = {"n1_10", "n1_20", "n2_10", "n2_20"}
 
@@ -280,60 +281,62 @@ def serialize_result(
 def load_signup_rows(request):
     import raid_helper as rh
 
-    require_signup_mode(request["mode"])
     cfg = request["config"]
-    lines, warnings = [], []
-    event_sources = {}
-    if request["mode"] == "csv":
-        emit("status", message="Reading signup CSV…", stage=0)
-        rows = read_signup_csv(request["csv_path"])
-        lines = [f"Signup CSV: {request['csv_path']}"]
-    else:
-        events = []
-        refs = request["events"]
-        for i, ref in enumerate(refs, 1):
-            emit("status", message=f"Loading event {i} of {len(refs)}…", stage=0)
-            events.append(rh.load_event(ref))
-        settings = cfg.get("raid_helper", {})
-        rows, lines, warnings = rh.events_to_rows(
-            events,
-            cfg,
-            overrides=settings.get("overrides"),
-            tentative=settings.get("tentative", "include"),
-            spec_overrides=settings.get("spec_overrides"),
-            event_sources=event_sources,
+    snapshot = request.get("snapshot")
+    if snapshot:
+        # Signups saved in the team folder with a shared roster; nothing is fetched.
+        return (
+            [deepcopy(r) for r in snapshot["rows"] if r.get("hypothetical") != "yes"],
+            ["Signups from the team folder (saved with a shared roster)"],
+            [],
+            deepcopy(snapshot["event_sources"]),
         )
+    event_sources = {}
+    events = []
+    refs = request["events"]
+    for i, ref in enumerate(refs, 1):
+        emit("status", message=f"Loading event {i} of {len(refs)}…", stage=0)
+        events.append(rh.load_event(ref))
+    settings = cfg.get("raid_helper", {})
+    rows, lines, warnings = rh.events_to_rows(
+        events,
+        cfg,
+        overrides=settings.get("overrides"),
+        tentative=settings.get("tentative", "include"),
+        spec_overrides=settings.get("spec_overrides"),
+        event_sources=event_sources,
+    )
     return rows, lines, warnings, event_sources
 
 
 def load_wcl_signups(request):
-    from player_profiles import source_for
+    from player_profiles import SOURCE
 
     rows, lines, warnings, _event_sources = load_signup_rows(request)
     return dict(
         planning_rows=rows,
-        profile_source=source_for(request["mode"], request.get("csv_path", "")),
+        profile_source=SOURCE,
         summary=lines,
         warnings=warnings,
     )
 
 
-def run(request):
+def prepare(request):
+    """Load signups and everything the scheduler and editors plan from."""
     import raid_builder as rb
 
     cfg = request["config"]
     data = json.loads(config_file("buffs.json").read_text(encoding="utf-8"))
-    b, gb = data["buffs"], data.get("group_buffs", [])
     rows, lines, warnings, event_sources = load_signup_rows(request)
     rows = validate_recruits(request.get("recruits", []), rows)
     from player_profiles import (
+        SOURCE,
         restrict_low_priority,
         restrict_overrides,
         restrict_relationships,
-        source_for,
     )
 
-    source = source_for(request["mode"], request.get("csv_path", ""))
+    source = SOURCE
     overrides = restrict_overrides(rows, source, request.get("saved_offspecs", {}))
     low_priority = restrict_low_priority(rows, source, request.get("low_priority_ids", []))
     import raid_parse as parse
@@ -365,6 +368,54 @@ def run(request):
         if cfg.get("relationships", {}).get("enabled", True)
         else []
     )
+    return dict(
+        data=data,
+        rows=rows,
+        lines=lines,
+        warnings=warnings,
+        event_sources=event_sources,
+        source=source,
+        overrides=overrides,
+        low_priority=low_priority,
+        records=records,
+        rotation=rotation,
+        players=players,
+        pairs=pairs,
+    )
+
+
+def load_team_signups(request):
+    """Signups only, with no schedule: the starting point for importing a team roster."""
+    ctx = prepare(request)
+    return dict(
+        signups_only=True,
+        rosters=[],
+        players=[],
+        summary=ctx["lines"],
+        warnings=ctx["warnings"],
+        metrics=dict(raids=0, filled=0, capacity=0, placed=0, eligible=0, both=0, both_possible=0),
+        event_sources=ctx["event_sources"],
+        planning_rows=ctx["rows"],
+        planning_buffs=ctx["data"],
+        planning_relationships=ctx["pairs"],
+        planning_offspecs=ctx["overrides"],
+        planning_low_priority_ids=ctx["low_priority"],
+        planning_parse_records=ctx["records"],
+        planning_rotation_credits=ctx["rotation"],
+        profile_source=ctx["source"],
+    )
+
+
+def run(request):
+    import raid_builder as rb
+
+    cfg = request["config"]
+    ctx = prepare(request)
+    data, rows, lines, warnings = ctx["data"], ctx["rows"], ctx["lines"], ctx["warnings"]
+    b, gb = data["buffs"], data.get("group_buffs", [])
+    event_sources, source, overrides = ctx["event_sources"], ctx["source"], ctx["overrides"]
+    low_priority, records, rotation = ctx["low_priority"], ctx["records"], ctx["rotation"]
+    players, pairs = ctx["players"], ctx["pairs"]
     result = rb.solve(
         players,
         cfg,
@@ -402,10 +453,53 @@ def run(request):
     return output
 
 
+def ensure_stdio():
+    """A windowed packaged build can start with no stdout; use the pipe the GUI gave us."""
+    if sys.stdout is None:
+        try:
+            sys.stdout = io.TextIOWrapper(
+                io.FileIO(1, "w", closefd=False), encoding="utf-8", line_buffering=True
+            )
+        except OSError:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
+
+
+def selftest():
+    """Check that everything a packaged build needs is really inside it."""
+    from zoneinfo import ZoneInfo
+
+    import ortools
+    from cryptography.fernet import Fernet
+    from ortools.sat.python import cp_model
+    from PIL import Image
+
+    model = cp_model.CpModel()
+    x = model.NewBoolVar("x")
+    model.Add(x == 1)
+    status = cp_model.CpSolver().Solve(model)
+    Image.new("RGB", (2, 2))
+    Fernet(Fernet.generate_key())
+    ZoneInfo("America/Chicago")
+    cfg = json.loads(config_file("config.json").read_text(encoding="utf-8"))
+    for module in ("raid_builder", "raid_team", "raid_wcl", "raid_helper"):
+        __import__(module)  # every application module must be inside the build
+
+    return {
+        "ortools": ortools.__version__,
+        "solved": status == cp_model.OPTIMAL,
+        "raids": sorted(cfg["raids"]),
+    }
+
+
 def main():
+    ensure_stdio()
     try:
+        if sys.argv[1:2] == ["--selftest"]:
+            emit("selftest", data=selftest())
+            return 0
         request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-        require_signup_mode(request["mode"])
         if request.get("operation") == "calculate_recruits":
             import raid_builder as rb
             from raid_recruitment import calculate
@@ -420,6 +514,8 @@ def main():
                 low_priority_ids=request.get("planning_low_priority_ids", []),
             )
             emit("recruitment", data=calculate(players, cfg, request["rosters"], emit))
+        elif request.get("operation") == "load_team_signups":
+            emit("team_signups", data=load_team_signups(request))
         elif request.get("operation") == "load_wcl_signups":
             emit("wcl_signups", data=load_wcl_signups(request))
         else:

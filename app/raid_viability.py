@@ -11,10 +11,6 @@ def capacity(rc):
     return int(rc["size"])
 
 
-def threshold(rc):
-    return max((9 * capacity(rc) + 9) // 10, sum(minimums(rc)))
-
-
 def minimums(rc):
     return (rc["min_tanks"], rc["min_healers"], rc["min_dps"])
 
@@ -29,22 +25,19 @@ def role_mask(roles):
 
 @lru_cache(maxsize=128)
 def _demand_vectors(size, mins, maxs, run):
-    """All aggregate exact role totals for full preceding raids + viable last."""
+    """All role totals that exactly fill `run` raids."""
 
-    def choices(seats):
-        return {
-            (a, b, seats - a - b)
-            for a in range(mins[0], maxs[0] + 1)
-            for b in range(mins[1], maxs[1] + 1)
-            if mins[2] <= seats - a - b <= maxs[2]
-        }
+    full = {
+        (a, b, size - a - b)
+        for a in range(mins[0], maxs[0] + 1)
+        for b in range(mins[1], maxs[1] + 1)
+        if mins[2] <= size - a - b <= maxs[2]
+    }
 
     vectors = {(0, 0, 0)}
-    full = choices(size)
-    for _ in range(run - 1):
+    for _ in range(run):
         vectors = {tuple(a + b for a, b in zip(x, y)) for x in vectors for y in full}
-    last = choices(max((9 * size + 9) // 10, sum(mins)))
-    return tuple(sorted({tuple(a + b for a, b in zip(x, y)) for x in vectors for y in last}))
+    return tuple(sorted(vectors))
 
 
 def demands(rc, run):
@@ -89,10 +82,9 @@ def enforce_if_viable(model, pool, rc, run, active, name, cache=None):
 
 
 def ready(members, rc):
+    """A raid is ready only with every seat filled and every role minimum met."""
     counts = Counter(r for _, r in members)
-    return len(members) >= threshold(rc) and all(
-        counts[r] >= v for r, v in zip(ROLES, minimums(rc))
-    )
+    return len(members) == capacity(rc) and all(counts[r] >= v for r, v in zip(ROLES, minimums(rc)))
 
 
 def draft_members(pool, rc, prefer=lambda p: 0):

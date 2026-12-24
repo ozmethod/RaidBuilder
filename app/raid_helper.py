@@ -107,7 +107,7 @@ def event_id(ref):
     return m.group(1)
 
 
-def load_event(ref, save_dir=None, retries=3):
+def load_event(ref, retries=3):
     """ref = event id, raid-helper URL, or path to a saved .json file."""
     if os.path.isfile(str(ref)):
         with open(ref, encoding="utf-8") as f:
@@ -141,10 +141,6 @@ def load_event(ref, save_dir=None, retries=3):
         raise RaidHelperError(f"Could not fetch event {eid} ({last})")
     if "signUps" not in data:
         raise RaidHelperError(f"Event {eid} has no 'signUps' (API said: {str(data)[:200]})")
-    if save_dir:
-        os.makedirs(save_dir, exist_ok=True)
-        with open(os.path.join(save_dir, f"{eid}.json"), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
     return data
 
 
@@ -393,16 +389,3 @@ def events_to_rows(
                 row[f"{c}_status"] = w["statuses"].get(c, "available")
         rows.append(row)
     return rows, summary, warnings
-
-
-def load_rows(refs, cfg, save_dir=None, event_sources=None):
-    rh = cfg.get("raid_helper", {})
-    events = [load_event(r, save_dir=save_dir) for r in refs]
-    return events_to_rows(
-        events,
-        cfg,
-        overrides=rh.get("overrides"),
-        tentative=rh.get("tentative", "include"),
-        spec_overrides=rh.get("spec_overrides"),
-        event_sources=event_sources,
-    )

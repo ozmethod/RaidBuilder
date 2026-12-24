@@ -56,14 +56,12 @@ def calculate(players, cfg, rosters, emit):
                 else "No feasible additional raid plan preserves the existing full raids. No PUGs were added."
             ),
         )
-    # Fewest recruits first. A full raid beats a partial one; if equally
-    # full, prefer seating more players, then the least disruptive plan.
+    # Fewest recruits first, then the larger raid, then the least disruptive plan.
     best = min(
         candidates,
         key=lambda p: (
             len(p["recruits"]),
-            -p["new_size"] / p["capacity"],
-            -p["new_size"],
+            -p["capacity"],
             p["penalty"],
         ),
     )
@@ -88,7 +86,7 @@ def calculate(players, cfg, rosters, emit):
     best["message"] = (
         f"{certainty}: {total} {'PUG' if total == 1 else 'PUGs'}"
         + (f" ({breakdown})" if breakdown else "")
-        + f". Extra {best['capacity']}-man: {cfg['nights'][best['night']]}, {best['new_size']}/{best['capacity']} seats. "
+        + f". Extra {best['capacity']}-man: {cfg['nights'][best['night']]}, {best['capacity']} seats. "
         + ("PUGs added to the list. " if total else "No PUGs need to be added. ")
         + "Build the schedule again to apply the plan."
     )
@@ -102,8 +100,6 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
     if raids[raid_type]["size"] != 10 and counts[night, raid_type]:
         return None, cp_model.INFEASIBLE
     target[night, raid_type] = counts[night, raid_type] + 1
-    new_slot = (night, raid_type, target[night, raid_type])
-    new_capacity = raids[raid_type]["size"]
     slots = [(n, t, i) for n in nights for t in raids for i in range(1, target.get((n, t), 0) + 1)]
     by_player, entries = defaultdict(list), defaultdict(list)
     role_entries = defaultdict(list)
@@ -126,7 +122,6 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
         m.Add(sum(v for *_, v in assigned) >= previous[p.name])
 
     recruits = {}
-    new_size = m.NewIntVar(viability.threshold(raids[raid_type]), new_capacity, "new_size")
     penalties = []
     penalty_bound = 0
     for n, t, i in slots:
@@ -140,7 +135,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
             recruits[n, t, i, j] = v
             es.append((role, cls, style, v))
         total = sum(v for *_, v in es)
-        m.Add(total == (new_size if (n, t, i) == new_slot else size))
+        m.Add(total == size)
         for role, minimum, maximum in [
             ("tank", rc["min_tanks"], rc["max_tanks"]),
             ("healer", rc["min_healers"], rc["max_healers"]),
@@ -210,14 +205,10 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
     ]
     change_penalty = len(prior_roles) - sum(kept)
     change_weight = penalty_bound + 1
-    size_weight = (len(prior_roles) + 1) * change_weight
-    # Lexicographic: fewest recruits, full extra group, least disruption, balance.
-    count_weight = (new_capacity + 1) * size_weight
+    # Lexicographic: fewest recruits, least disruption, balance.
+    count_weight = (len(prior_roles) + 1) * change_weight
     m.Minimize(
-        count_weight * sum(recruits.values())
-        + size_weight * (new_capacity - new_size)
-        + change_weight * change_penalty
-        + sum(penalties)
+        count_weight * sum(recruits.values()) + change_weight * change_penalty + sum(penalties)
     )
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 15
@@ -242,8 +233,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
         recruits=recs,
         night=night,
         raid_type=raid_type,
-        capacity=new_capacity,
-        new_size=solver.Value(new_size),
+        capacity=raids[raid_type]["size"],
         penalty=solver.Value(change_weight * change_penalty + sum(penalties)),
         minimum_proven=min_proven,
     ), status

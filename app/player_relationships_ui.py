@@ -1,10 +1,9 @@
-"""Edit symmetric, source-scoped relationship preferences."""
+"""Edit symmetric relationship preferences."""
 
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from player_profiles import source_for
-from player_profiles_ui import SOURCE_LABELS, active_source_labels
+from player_profiles import SOURCE
 from raid_gui_layout import fit_window, pin_footer, scroll_tree, wrap_label
 
 
@@ -27,19 +26,6 @@ class RelationshipsDialog:
             ),
             700,
         ).pack(fill="x", pady=(4, 8))
-        self.source = tk.StringVar(
-            value=SOURCE_LABELS[source_for(app.mode.get(), app.csv_path.get())]
-        )
-        source = ttk.Combobox(
-            f,
-            textvariable=self.source,
-            values=list(active_source_labels().values()),
-            state="readonly",
-            width=18,
-        )
-        if len(active_source_labels()) > 1:
-            source.pack(anchor="w")
-        source.bind("<<ComboboxSelected>>", self.refresh)
         table, self.tree = scroll_tree(
             f, columns=("a", "b", "kind"), show="headings", selectmode="browse", height=7
         )
@@ -81,13 +67,9 @@ class RelationshipsDialog:
         row.pack(side="bottom", fill="x", pady=(5, 0), before=table)
         self.refresh()
 
-    def source_key(self):
-        return next(k for k, v in active_source_labels().items() if v == self.source.get())
-
     def refresh(self, _=None):
-        source = self.source_key()
         self.labels = {}
-        for uid, p in self.store.data[source].items():
+        for uid, p in self.store.data[SOURCE].items():
             self.labels[uid] = f"{p.get('label') or p.get('last_name') or uid} [{uid}]"
         self.ids = {label: uid for uid, label in self.labels.items()}
         for widget in self.entries:
@@ -96,7 +78,7 @@ class RelationshipsDialog:
         self.b.set("")
         self.tree.delete(*self.tree.get_children())
         self.items = {}
-        for p in self.store.relationship_pairs(source):
+        for p in self.store.relationship_pairs(SOURCE):
             i = self.tree.insert(
                 "",
                 "end",
@@ -124,7 +106,7 @@ class RelationshipsDialog:
     def save(self):
         try:
             self.store.set_relationship(
-                self.source_key(),
+                SOURCE,
                 self.ids.get(self.a.get(), ""),
                 self.ids.get(self.b.get(), ""),
                 "friend" if self.kind.get() == "Prefer together" else "avoid",
@@ -141,7 +123,7 @@ class RelationshipsDialog:
             return
         p = self.items[selected[0]]
         try:
-            self.store.remove_relationship(self.source_key(), p["a"], p["b"])
+            self.store.remove_relationship(SOURCE, p["a"], p["b"])
         except (ValueError, OSError) as e:
             messagebox.showerror("Could not remove relationship", str(e), parent=self.window)
             return

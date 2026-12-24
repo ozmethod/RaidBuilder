@@ -20,8 +20,8 @@ from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.fernet import Fernet, InvalidToken
+from raid_paths import DEV_DIR, migrate_local_file
 from raid_paths import ROOT as APP_ROOT
-from raid_paths import migrate_local_file
 from raid_signup_profiles import ROLE_ALIASES, SIGNED, canonical_spec, normalize_hunter_profiles
 
 REQUEST_TIMEOUT_SECONDS = 20
@@ -55,7 +55,11 @@ CREDENTIALS_KEY = b"TrgZvtOlxfR8-d2Lm4zMNmT6jMDpQ9VwGBjU4oxP_aw="
 
 def local_credentials_enabled(root=APP_ROOT):
     """Only the private test package ships the explicit opt-in marker."""
-    return (Path(root) / "dev" / CREDENTIALS_TEST_MARKER).is_file()
+    marker = Path(root) / "dev" / CREDENTIALS_TEST_MARKER
+    # A packaged build carries the marker inside the executable instead of next to it.
+    return marker.is_file() or (
+        Path(root) == APP_ROOT and (DEV_DIR / CREDENTIALS_TEST_MARKER).is_file()
+    )
 
 
 def load_local_credentials(root=APP_ROOT, environ=None):
@@ -279,6 +283,30 @@ def report_code(value):
     return match[1]
 
 
+def guild_reference(value):
+    """A guild ID, or a Warcraft Logs guild page URL, as {"id": n} or region/server/name."""
+    value = str(value).strip()
+    if re.fullmatch(r"\d{1,9}", value) and int(value) > 0:
+        return {"id": int(value)}
+    url = urlsplit(value)
+    if url.scheme == "https" and (url.netloc or "").lower() in GUILD_HOSTS:
+        path = url.path.rstrip("/")
+        by_id = re.fullmatch(r"/guild/(?:[a-z]+/)?(\d{1,9})(?:/.*)?", path)
+        if by_id and int(by_id[1]) > 0:
+            return {"id": int(by_id[1])}
+        named = re.fullmatch(r"/guild/([A-Za-z]{2,8})/([^/]+)/([^/]+)", path)
+        if named and named[1].casefold() not in {"id", "characters", "reports", "rankings"}:
+            return {
+                "serverRegion": named[1].upper(),
+                "serverSlug": unquote(named[2]).casefold(),
+                "name": unquote(named[3]).replace("+", " "),
+            }
+    raise ValueError(
+        "Paste a Warcraft Logs guild page URL (for example forever.warcraftlogs.com/guild/id/12345) "
+        "or the guild's numeric ID."
+    )
+
+
 def name_tokens(name):
     """Treat separators, accents, punctuation and emoji as name formatting."""
     folded = unicodedata.normalize("NFKD", str(name).casefold())
@@ -414,14 +442,6 @@ def suggest_report_matches(targets, characters, cache, profiles=None):
     return result
 
 
-def suggest_report_links(targets, characters, cache, profiles=None):
-    """Compatibility wrapper returning only proposed IDs."""
-    return {
-        i: ident
-        for i, (ident, _) in suggest_report_matches(targets, characters, cache, profiles).items()
-    }
-
-
 def suggest_class_only_matches(targets, characters, cache, proposals):
     """Optional weak suggestions: only one remaining group and report character of a class.
     Explicitly requested in the UI; previous assignments and links remain protected.
@@ -472,8 +492,6 @@ def signup_targets(rows, source, cfg):
     """All actual signed players (including benched), matching scheduler signup normalization."""
     from player_profiles import eligible_identity, normalized
 
-    if source == "demo":
-        return []
     seen = set()
     result = []
     for raw in rows:
@@ -711,6 +729,27 @@ GUILD_CHARACTERS_QUERY = (
  } }
 }"""
 )
+GUILD_BY_ID_QUERY = """query GuildLookup($id: Int!) {
+ guildData { guild(id: $id) { id name } }
+}"""
+GUILD_BY_NAME_QUERY = """query GuildLookup($name: String!, $serverSlug: String!, $serverRegion: String!) {
+ guildData { guild(name: $name, serverSlug: $serverSlug, serverRegion: $serverRegion) { id name } }
+}"""
+GUILD_ROSTER_QUERY = """query GuildRoster($guild: Int!, $page: Int!) {
+ characterData { characters(guildID: $guild, limit: 100, page: $page) {
+  has_more_pages data { id name classID level }
+ } }
+}"""
+# The same read without the level field, used only if WCL rejects `level`.
+GUILD_ROSTER_NO_LEVEL_QUERY = GUILD_ROSTER_QUERY.replace("classID level", "classID")
+ROSTER_LEVEL = 60
+MAX_ROSTER_PAGES = 10
+GUILD_HOSTS = {
+    "forever.warcraftlogs.com",
+    "www.warcraftlogs.com",
+    "classic.warcraftlogs.com",
+    "warcraftlogs.com",
+}
 MAX_LOOKUP_SEEDS = 6
 MAX_LOOKUP_GUILDS = 3
 MAX_GUILD_PAGES = 4
@@ -1104,6 +1143,106 @@ class WCLClient:
         )
         fail(
             f"API servers: {metadata}; matching guilds: {len(guilds)}; {'guild search limit reached' if partial else 'no exact verified character found'}"
+        )
+
+    def guild_roster(self, reference, level=ROSTER_LEVEL, progress=None, cancelled=None):
+        """Read a guild's characters from WCL, keeping only the given level when WCL reports it.
+
+        Returns a report-shaped dict so the existing review screen can use it. If WCL
+        rejects the `level` field the roster is read without it, and the result says so.
+        """
+        progress = progress or (lambda message: None)
+        cancelled = cancelled or (lambda: False)
+        ref = guild_reference(reference)
+
+        def check():
+            if cancelled():
+                raise WCLError("Guild import cancelled.")
+
+        def fail(message):
+            text = self.error_messages(message) if isinstance(message, dict) else str(message)
+            if is_quota_error(text):
+                raise WCLQuotaError("WCL points quota reached. " + text)
+            raise WCLError(f"WCL guild lookup failed: {text}", True)
+
+        check()
+        progress("Looking up the guild")
+        if "id" in ref:
+            data = self._graphql(GUILD_BY_ID_QUERY, dict(id=ref["id"]))
+        else:
+            data = self._graphql(GUILD_BY_NAME_QUERY, dict(ref))
+        if data.get("errors"):
+            fail(data)
+        try:
+            guild = data["data"]["guildData"]["guild"]
+        except (KeyError, TypeError):
+            raise WCLError("Unexpected WCL guild response. No profiles changed.", True) from None
+        if not isinstance(guild, dict) or type(guild.get("id")) is not int or guild["id"] <= 0:
+            raise WCLError("Guild not found. Check the guild URL or ID. No profiles changed.")
+        guild_id, guild_name = guild["id"], str(guild.get("name") or guild["id"])
+        classes = {v: k for k, v in self.class_ids.items()}
+        found, skipped = {}, dict(level=0, class_=0, unknown_level=0)
+        with_level, truncated, page = True, False, 1
+        while page <= MAX_ROSTER_PAGES:
+            check()
+            progress(f"Reading {guild_name} roster, page {page}")
+            query = GUILD_ROSTER_QUERY if with_level else GUILD_ROSTER_NO_LEVEL_QUERY
+            data = self._graphql(query, dict(guild=guild_id, page=page))
+            if data.get("errors"):
+                text = self.error_messages(data)
+                if with_level and "level" in text.casefold() and not is_quota_error(text):
+                    with_level = False  # WCL has no level field here: read the rest without it
+                    continue
+                fail(data)
+            try:
+                collection = data["data"]["characterData"]["characters"]
+                rows, more = collection["data"], collection["has_more_pages"]
+                if not isinstance(rows, list) or type(more) is not bool:
+                    raise TypeError
+            except (KeyError, TypeError):
+                raise WCLError(
+                    "Unexpected WCL roster response. No profiles changed.", True
+                ) from None
+            for char in rows:
+                if not isinstance(char, dict) or type(char.get("id")) is not int or char["id"] <= 0:
+                    continue
+                name = char.get("name")
+                cls = classes.get(char.get("classID"))
+                if not isinstance(name, str) or not name.strip() or cls is None:
+                    skipped["class_"] += 1
+                    continue
+                if with_level:
+                    value = char.get("level")
+                    if type(value) is int and value != level:
+                        skipped["level"] += 1
+                        continue
+                    if type(value) is not int:
+                        skipped["unknown_level"] += 1
+                found[char["id"]] = dict(
+                    id=character_id(char["id"]), name=name.strip(), **{"class": cls}
+                )
+            if not more:
+                break
+            page += 1
+        else:
+            truncated = True
+        if not found:
+            raise WCLError(
+                f"No level {level} characters found for guild {guild_name}."
+                if with_level
+                else f"No supported characters found for guild {guild_name}."
+            )
+        return dict(
+            kind="guild",
+            code=f"guild-{guild_id}",
+            title=guild_name,
+            zone=f"Guild roster, level {level} only"
+            if with_level
+            else "Guild roster (WCL gave no level, so all levels are listed)",
+            characters=sorted(found.values(), key=lambda x: (x["name"].casefold(), x["id"])),
+            skipped=skipped,
+            level_filtered=with_level,
+            truncated=truncated,
         )
 
     def report_characters(self, reference):

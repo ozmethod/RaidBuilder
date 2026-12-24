@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import csv
 import json
 import os
 import queue
@@ -13,13 +12,14 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import raid_log
 import raid_parse as parse
 import raid_reporting as reporting
-import raid_signup_profiles as signup_profiles
-from player_profiles import SPEC_OPTIONS, ProfileStore, source_for
+from player_profiles import SOURCE, SPEC_OPTIONS, ProfileStore
 from raid_gui_layout import (
     ACCENT,
     BG,
@@ -46,7 +46,7 @@ from raid_gui_layout import (
     wrap_button_bar,
     wrap_label,
 )
-from raid_paths import APP_DIR, FIXTURE_DIR, ROOT, config_file
+from raid_paths import APP_DIR, DATA_DIR, FROZEN, ROOT, config_file
 from raid_signup_profiles import SIGNUP_WEIGHTS
 
 CLASSES = {
@@ -265,9 +265,7 @@ def set_text(t, value):
 
 def load_gui_config():
     cfg = json.loads(config_file("config.json", ROOT).read_text(encoding="utf-8"))
-    # Event references are weekly inputs, not reusable GUI defaults.
-    # Also ignore values left in config.json by older releases.
-    cfg.setdefault("raid_helper", {})["events"] = []
+    cfg.setdefault("raid_helper", {})
     for key, default in SIGNUP_WEIGHTS.values():
         cfg.setdefault("weights", {}).setdefault(key, default)
     from raid_attendance import ROTATION_WEIGHTS
@@ -298,6 +296,13 @@ class RaidApp:
         self.cfg = load_gui_config()
         self.recruits = []
         self.result = None
+        self.team_base = None  # signups loaded for Team rosters without a schedule
+        self.last_changes = (
+            None  # (cfg, {label: roster}, from label, to label) of the last team load
+        )
+        self.team_loaded = self.team_failed = None  # what to do after a signup load
+        self.team_fresh = False  # the current load delivered its signups
+        self.reported_errors = set()
         self.roster_baseline = None
         self.process = None
         self.tmp = None
@@ -476,24 +481,6 @@ class RaidApp:
         body.columnconfigure(0, weight=1)
         source = section(body, "Signup sources")
         source.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
-        self.mode = tk.StringVar(value="events")
-        row = ttk.Frame(source, style="Card.TFrame")
-        if signup_profiles.CSV_ENABLED:
-            row.pack(fill="x")
-            ttk.Radiobutton(
-                row,
-                text="Raid-Helper events / JSON",
-                variable=self.mode,
-                value="events",
-                command=self.switch_source,
-            ).pack(side="left")
-            ttk.Radiobutton(
-                row,
-                text="Signup CSV",
-                variable=self.mode,
-                value="csv",
-                command=self.switch_source,
-            ).pack(side="left", padx=12)
         self.events_frame = ttk.Frame(source, style="Card.TFrame")
         self.events_frame.pack(fill="both", expand=True, pady=(10, 0))
         ttk.Label(
@@ -512,6 +499,10 @@ class RaidApp:
         ttk.Button(r, text="Clear", command=lambda: self.event_text.delete("1.0", "end")).pack(
             side="left"
         )
+        self.refresh_signups_button = ttk.Button(
+            r, text="Refresh signups", command=self.refresh_signups, state="disabled"
+        )
+        self.refresh_signups_button.pack(side="left", padx=(6, 0))
         ttk.Label(
             self.events_frame,
             text="Enter the events for the current Tuesday–Monday raid week.",
@@ -519,18 +510,6 @@ class RaidApp:
             wraplength=480,
             foreground=MUTED,
         ).pack(anchor="w", pady=(7, 0))
-        self.csv_frame = ttk.Frame(source, style="Card.TFrame")
-        self.csv_path = tk.StringVar()
-        if signup_profiles.CSV_ENABLED:
-            ttk.Entry(self.csv_frame, textvariable=self.csv_path).pack(fill="x")
-            csv_tools = ttk.Frame(self.csv_frame, style="Card.TFrame")
-            csv_tools.pack(fill="x", pady=6)
-            ttk.Button(csv_tools, text="Browse CSV…", command=self.choose_csv).pack(side="left")
-            ttk.Button(
-                csv_tools,
-                text="Use example CSV",
-                command=lambda: self.csv_path.set(str(FIXTURE_DIR / "example_signups.csv")),
-            ).pack(side="left", padx=6)
         self.bench_rotation_enabled = tk.BooleanVar(
             value=self.cfg.get("bench_rotation_enabled", True)
         )
@@ -851,9 +830,7 @@ class RaidApp:
         return dict(
             operation="load_wcl_signups",
             config=cfg,
-            mode=self.mode.get(),
             events=refs,
-            csv_path=self.csv_path.get(),
         )
 
     def open_wcl(self):
@@ -870,11 +847,6 @@ class RaidApp:
             )
             return
         req = self.wcl_signup_request()
-        try:
-            signup_profiles.require_signup_mode(req["mode"])
-        except ValueError as e:
-            messagebox.showerror("Check setup", str(e), parent=self.root)
-            return
         if self.wcl_week_signups is not None:
             data, loaded_request = self.wcl_week_signups
             if req != loaded_request:
@@ -890,35 +862,22 @@ class RaidApp:
             )
             WCLDialog(self, data, loaded_request["config"])
             return
-        source = source_for(req["mode"], req["csv_path"])
-        if source == "demo":
-            messagebox.showinfo(
-                "Demo data",
-                "The fictional demo signup sheet cannot be linked to Warcraft Logs.",
-                parent=self.root,
-            )
-            return
-        if (req["mode"] == "events" and not req["events"]) or (
-            req["mode"] == "csv" and not req["csv_path"].strip()
-        ):
+        if not req["events"]:
             from raid_wcl_ui import WCLDialog
 
             WCLDialog(
                 self,
-                dict(profile_source=source, planning_rows=[]),
+                dict(profile_source=SOURCE, planning_rows=[]),
                 req["config"],
                 saved_only=True,
             )
             return
-        if req["mode"] == "events" and len(req["events"]) > 4:
+        if len(req["events"]) > 4:
             messagebox.showerror(
                 "Check setup",
                 "Enter one to four Raid-Helper event links, IDs or JSON paths.",
                 parent=self.root,
             )
-            return
-        if req["mode"] == "csv" and not Path(req["csv_path"]).is_file():
-            messagebox.showerror("Check setup", "Choose an existing signup CSV.", parent=self.root)
             return
         self.launch_worker(req)
 
@@ -960,26 +919,6 @@ class RaidApp:
         from player_relationships_ui import RelationshipsDialog
 
         RelationshipsDialog(self)
-
-    def switch_source(self):
-        if not signup_profiles.CSV_ENABLED:
-            self.mode.set("events")
-        if self.mode.get() == "events":
-            self.csv_frame.pack_forget()
-            self.events_frame.pack(fill="both", expand=True, pady=(10, 0))
-        else:
-            self.events_frame.pack_forget()
-            self.csv_frame.pack(fill="x", pady=(10, 0))
-
-    def choose_csv(self):
-        if not signup_profiles.CSV_ENABLED:
-            return
-        p = filedialog.askopenfilename(
-            title="Choose signup CSV",
-            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
-        )
-        if p:
-            self.csv_path.set(p)
 
     def refresh_recruits(self):
         clear_tree(self.recruit_tree)
@@ -1025,6 +964,7 @@ class RaidApp:
             messagebox.showinfo(
                 "Build a schedule first",
                 "Build a successful schedule with the current setup before calculating PUGs.",
+                parent=self.root,
             )
             return
         req = copy.deepcopy(self.last_successful_request)
@@ -1156,24 +1096,22 @@ class RaidApp:
             command=lambda: self.open_result_window("report"),
             state="disabled",
         )
-        self.compare_button = ttk.Button(
+        self.team_button = ttk.Button(
             toolbar,
-            text="Compare rosters…",
-            command=lambda: self.open_result_window("comparison"),
-            state="disabled",
+            text="Team rosters…",
+            command=self.open_team,
         )
         for button in (
             self.player_schedule_button,
             self.warning_button,
             self.report_button,
-            self.compare_button,
+            self.team_button,
         ):
             button.pack(side="left", padx=(0, 6))
         self.result_buttons = (
             self.player_schedule_button,
             self.warning_button,
             self.report_button,
-            self.compare_button,
         )
         self.refresh_roster_toolbar = wrap_button_bar(toolbar)
         pan = ttk.Panedwindow(self.rosters, orient="horizontal")
@@ -1252,23 +1190,88 @@ class RaidApp:
             finally:
                 self.editor_fallback.grab_release()
 
-    def open_editor(self, legacy=False):
-        if (
-            self.running
-            or not self.result
+    def refresh_signups(self):
+        """Reload the signups from the Setup events and carry the current schedule over."""
+        if self.running:
+            return
+        from raid_team_ui import refresh_signups
+
+        refresh_signups(self)
+
+    def team_context(self):
+        """(result, request) for Team rosters: the built schedule, else loaded signups."""
+        if self.result and self.last_successful_request and self.result["metrics"]["raids"]:
+            return self.result, self.last_successful_request
+        return self.team_base
+
+    def load_team_signups(self, snapshot=None, done=None, failed=None):
+        """Load signups without building a schedule.
+
+        done() runs only when this load succeeded; failed() when it failed or was
+        cancelled, so nobody goes on with signups left over from an earlier load.
+
+        With a snapshot (the week.json of a shared roster) nothing is fetched and
+        Setup needs no events; otherwise the Setup tab's events are read.
+        """
+        if self.running:
+            return
+        try:
+            req = self.request(require_events=snapshot is None)
+        except ValueError as e:
+            messagebox.showerror("Check setup", str(e), parent=self.root)
+            return
+        req["operation"] = "load_team_signups"
+        if snapshot is not None:
+            req.update(
+                events=[],
+                recruits=[],
+                snapshot=dict(rows=snapshot["signups"], event_sources=snapshot["events"]),
+            )
+        self.team_loaded, self.team_failed = done, failed
+        if self.launch_worker(req) is False:
+            self.team_loaded = self.team_failed = None
+            if failed:
+                failed()
+
+    def open_team(self):
+        if self.running:
+            return
+        try:
+            from raid_team_ui import TeamDialog
+
+            TeamDialog(self)
+        except (ValueError, ImportError) as e:
+            messagebox.showerror("Could not open team rosters", str(e), parent=self.root)
+
+    def adopt_recruits(self, request):
+        """Add the PUGs of a loaded team roster to Setup, so a rebuild includes them."""
+        have = {r["name"].casefold() for r in self.recruits}
+        new = [r for r in request.get("recruits", []) if r["name"].casefold() not in have]
+        if new:
+            self.recruits.extend(copy.deepcopy(new))
+            self.refresh_recruits()
+
+    def open_editor(self, legacy=False, proposal=None, base=None):
+        if self.running:
+            return
+        if base is None and (
+            not self.result
             or not self.last_successful_request
             or not self.result["metrics"]["raids"]
         ):
-            return
+            # Without a built schedule, a team proposal can still be opened on loaded signups.
+            base = self.team_base if proposal else None
+            if base is None:
+                return
         try:
             if legacy:
                 from raid_editor_ui import RosterEditorDialog
 
-                RosterEditorDialog(self)
+                RosterEditorDialog(self, proposal, base)
             else:
                 from raid_visual_editor_ui import VisualRosterEditorDialog
 
-                VisualRosterEditorDialog(self)
+                VisualRosterEditorDialog(self, proposal, base)
         except (ValueError, ImportError) as e:
             messagebox.showerror("Could not edit roster", str(e), parent=self.root)
 
@@ -1350,10 +1353,6 @@ class RaidApp:
         ).grid(row=1, column=1, sticky="ew", pady=3)
         self.search.trace_add("write", lambda *_: self.show_players())
         self.filter.trace_add("write", lambda *_: self.show_players())
-        actions = ttk.Frame(self.players)
-        if signup_profiles.CSV_ENABLED:
-            actions.pack(fill="x", pady=(0, 6))
-            ttk.Button(actions, text="Export CSV…", command=self.export_csv).pack(side="right")
         holder, self.player_tree = tree(
             self.players,
             ["Player", "Tuesday", "Sunday", "Both"],
@@ -1519,6 +1518,8 @@ class RaidApp:
         self.run_id += 1
         self.messages = queue.Queue()
         self.result = None
+        self.team_base = None
+        self.last_changes = None
         self.roster_baseline = None
         self.last_successful_request = None
         self.pending_request = None
@@ -1528,9 +1529,6 @@ class RaidApp:
         self.cancelled = False
         self.started = 0
         self.event_text.delete("1.0", "end")
-        self.csv_path.set("")
-        self.mode.set("events")
-        self.switch_source()
         self.recruits.clear()
         self.refresh_recruits()
         for value in self.metrics.values():
@@ -1567,7 +1565,7 @@ class RaidApp:
         self.tabs.select(self.setup)
         self.status.set("Raid week reset. Enter signup sources for the new week.")
 
-    def request(self):
+    def request(self, require_events=True):
         cfg = copy.deepcopy(self.cfg)
         try:
             minutes = float(self.minutes.get())
@@ -1597,12 +1595,8 @@ class RaidApp:
         refs = [
             line.strip() for line in self.event_text.get("1.0", "end").splitlines() if line.strip()
         ]
-        mode = self.mode.get()
-        signup_profiles.require_signup_mode(mode)
-        if mode == "events" and not 1 <= len(refs) <= 4:
+        if require_events and not 1 <= len(refs) <= 4:
             raise ValueError("Enter one to four Raid-Helper event links, IDs or JSON paths.")
-        if mode == "csv" and not Path(self.csv_path.get()).is_file():
-            raise ValueError("Choose an existing signup CSV.")
         try:
             budget = int(self.relationship_budget.get())
             if not 0 <= budget <= 1000000:
@@ -1619,23 +1613,22 @@ class RaidApp:
                 "Player profiles could not be loaded. Repair the file or disable saved offspecs and relationship preferences to run without profiles (including low roster priority). "
                 + self.profile_error
             )
-        source = source_for(mode, self.csv_path.get())
         overrides = (
-            self.profile_store.overrides(source)
+            self.profile_store.overrides(SOURCE)
             if self.use_profiles.get() and self.profile_store
             else {}
         )
         pairs = (
-            self.profile_store.relationship_pairs(source)
+            self.profile_store.relationship_pairs(SOURCE)
             if self.relationship_enabled.get() and self.profile_store
             else []
         )
-        low_priority = self.profile_store.low_priority_ids(source) if self.profile_store else []
+        low_priority = self.profile_store.low_priority_ids(SOURCE) if self.profile_store else []
         cache = {}
         cfg.setdefault("parse_night", {})["enabled"] = False
         if self.parse_enabled.get() is True:
-            if self.profile_store is None or source == "demo":
-                raise ValueError("Parse Night requires saved player profiles for real signups.")
+            if self.profile_store is None:
+                raise ValueError("Parse Night requires saved player profiles.")
             try:
                 n, t = self.parse_targets[self.parse_target.get()]
                 weight = int(self.parse_weight.get())
@@ -1651,7 +1644,7 @@ class RaidApp:
                 weight=weight,
             )
             parse.settings(cfg)
-            cache = self.profile_store.wcl_cache(source)
+            cache = self.profile_store.wcl_cache(SOURCE)
             if not cache:
                 raise ValueError(
                     "No saved Warcraft Logs parses. Refresh parses first or turn Parse Night off."
@@ -1660,9 +1653,7 @@ class RaidApp:
             low_priority_ids=low_priority,
             relationship_pairs=pairs,
             config=cfg,
-            mode=mode,
             events=refs,
-            csv_path=self.csv_path.get(),
             recruits=copy.deepcopy(self.recruits),
             cross_role=self.cross_role.get(),
             saved_offspecs=overrides,
@@ -1675,18 +1666,19 @@ class RaidApp:
         try:
             req = self.request()
         except ValueError as e:
-            messagebox.showerror("Check setup", str(e))
+            messagebox.showerror("Check setup", str(e), parent=self.root)
             return
         self.launch_worker(req)
 
     def launch_worker(self, req):
+        """Start the background process. Returns False if it could not be started."""
         self.tmp = tempfile.TemporaryDirectory(prefix="raid-builder-")
         request_file = Path(self.tmp.name) / "request.json"
         request_file.write_text(json.dumps(req), encoding="utf-8")
         exe = sys.executable
         if os.name == "nt" and Path(exe).name.lower() == "pythonw.exe":
             exe = str(Path(exe).with_name("python.exe"))
-        args = [exe, "-u", str(APP_DIR / "raid_gui_worker.py"), str(request_file)]
+        args = worker_command(exe, request_file)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             self.process = subprocess.Popen(
@@ -1701,8 +1693,8 @@ class RaidApp:
         except OSError as e:
             self.tmp.cleanup()
             self.tmp = None
-            messagebox.showerror("Could not start solver", str(e))
-            return
+            messagebox.showerror("Could not start solver", str(e), parent=self.root)
+            return False
         self.run_id += 1
         rid = self.run_id
         proc = self.process
@@ -1711,6 +1703,7 @@ class RaidApp:
         self.started = time.monotonic()
         self.pending_request = req
         self.wcl_loaded = None
+        self.team_fresh = False
         self.update_calculate_button()
         self.edit_button.configure(state="disabled")
         self.update_result_buttons()
@@ -1721,6 +1714,8 @@ class RaidApp:
         self.status.set(
             "Loading signups for Warcraft Logs…"
             if req.get("operation") == "load_wcl_signups"
+            else "Loading signups…"
+            if req.get("operation") == "load_team_signups"
             else "Starting solver…"
         )
         self.progress.grid()
@@ -1736,6 +1731,7 @@ class RaidApp:
             self.messages.put((rid, {"kind": "exit", "code": code}))
 
         threading.Thread(target=reader, daemon=True).start()
+        return True
 
     def cancel(self):
         if self.process and self.process.poll() is None:
@@ -1756,7 +1752,63 @@ class RaidApp:
         self.cancel_button.configure(state="disabled")
         self.reset_week_button.configure(state="normal")
 
+    def install_result(self, result, request, message=None):
+        """Make a schedule the app's current one, exactly as a finished build does."""
+        self.result = result
+        self.last_successful_request = request
+        self.render()
+        warning_count = sum(
+            len(p.get("warnings", [])) for p in self.result.get("players", [])
+        ) + len(self.result.get("warnings", []))
+        self.status.set(
+            message
+            or (
+                f"Schedule ready. Review {warning_count} signup warning(s)."
+                if warning_count
+                else "Schedule ready. Review rosters and export your report."
+            )
+        )
+        if self.profile_store:
+            try:
+                cfg = self.last_successful_request["config"]
+                self.profile_store.observe(
+                    self.result["planning_rows"],
+                    self.result["profile_source"],
+                    cfg["nights"],
+                    cfg["raids"],
+                )
+            except (OSError, ValueError) as e:
+                self.status.set("Schedule ready, but player profiles could not be saved.")
+                messagebox.showwarning("Profiles not saved", str(e), parent=self.root)
+
     def poll(self):
+        """Handle solver messages and refresh the controls; keeps going after any error."""
+        try:
+            self.handle_messages()
+            self.update_controls()
+        except Exception:
+            self.report_error("Main window update")
+        finally:
+            self.poll_job = self.root.after(120, self.poll)
+
+    def report_error(self, where, exc_info=None):
+        """Log an unexpected error and tell the user once per distinct problem."""
+        kind, value, tb = exc_info or sys.exc_info()
+        frames = traceback.extract_tb(tb)
+        key = (kind, frames[-1].filename, frames[-1].lineno) if frames else (kind, str(value))
+        if key in self.reported_errors:
+            return
+        self.reported_errors.add(key)
+        raid_log.write_exception(where, kind, value, tb)
+        self.status.set("Something went wrong. Details were saved to the error log.")
+        messagebox.showerror(
+            "Something went wrong",
+            f"{kind.__name__}: {value}\n\nThe program is still running. Details were saved "
+            f"to:\n{raid_log.LOG_PATH}",
+            parent=self.root,
+        )
+
+    def handle_messages(self):
         try:
             while True:
                 rid, msg = self.messages.get_nowait()
@@ -1766,31 +1818,16 @@ class RaidApp:
                 if kind == "status" and not self.cancelled:
                     self.status.set(msg["message"])
                 elif kind == "result" and not self.cancelled:
-                    self.result = msg["data"]
-                    self.last_successful_request = self.pending_request
-                    self.render()
-                    warning_count = sum(
-                        len(p.get("warnings", [])) for p in self.result["players"]
-                    ) + len(self.result.get("warnings", []))
-                    self.status.set(
-                        f"Schedule ready. Review {warning_count} signup warning(s)."
-                        if warning_count
-                        else "Schedule ready. Review rosters and export your report."
-                    )
-                    if self.profile_store:
-                        try:
-                            cfg = self.last_successful_request["config"]
-                            self.profile_store.observe(
-                                self.result["planning_rows"],
-                                self.result["profile_source"],
-                                cfg["nights"],
-                                cfg["raids"],
-                            )
-                        except (OSError, ValueError) as e:
-                            self.status.set(
-                                "Schedule ready, but player profiles could not be saved."
-                            )
-                            messagebox.showwarning("Profiles not saved", str(e), parent=self.root)
+                    self.install_result(msg["data"], self.pending_request)
+                elif kind == "team_signups" and not self.cancelled:
+                    request = {
+                        k: v
+                        for k, v in self.pending_request.items()
+                        if k not in ("snapshot", "operation")
+                    }
+                    self.team_base = (msg["data"], request)
+                    self.team_fresh = True
+                    self.status.set("Signups loaded for Team rosters. No schedule was built.")
                 elif kind == "wcl_signups" and not self.cancelled:
                     self.wcl_loaded = msg["data"]
                 elif kind == "recruitment" and not self.cancelled:
@@ -1807,19 +1844,24 @@ class RaidApp:
                         self.refresh_recruits()
                         self.tabs.select(self.setup)
                         self.status.set(plan["message"])
-                        messagebox.showinfo("Additional raid PUGs", plan["message"])
+                        messagebox.showinfo(
+                            "Additional raid PUGs", plan["message"], parent=self.root
+                        )
                 elif kind == "error" and not self.cancelled:
                     self.status.set("Run failed — check input.")
                     self.last_error = msg.get("detail", "")
+                    raid_log.write("Solver process", self.last_error or msg["message"])
                     messagebox.showerror(
                         {
                             "calculate_recruits": "Could not calculate PUGs",
                             "load_wcl_signups": "Could not load signups",
+                            "load_team_signups": "Could not load signups",
                         }.get(
                             self.pending_request.get("operation"),
                             "Could not build schedule",
                         ),
                         msg["message"],
+                        parent=self.root,
                     )
                 elif kind == "exit":
                     if self.cancelled:
@@ -1829,6 +1871,11 @@ class RaidApp:
                             f"Solver exited with code {msg['code']}. Check Python dependencies."
                         )
                     self.finish()
+                    loaded = self.team_fresh and not self.cancelled and not msg["code"]
+                    callback = self.team_loaded if loaded else self.team_failed
+                    self.team_loaded = self.team_failed = None
+                    if callback and self.pending_request.get("operation") == "load_team_signups":
+                        callback()
                     if (
                         not self.cancelled
                         and not msg["code"]
@@ -1838,6 +1885,8 @@ class RaidApp:
                         self.show_wcl_signups(self.wcl_loaded, self.pending_request)
         except queue.Empty:
             pass
+
+    def update_controls(self):
         if self.running:
             sec = int(time.monotonic() - self.started)
             self.timer.set(f"{sec // 60:02}:{sec % 60:02}")
@@ -1861,7 +1910,12 @@ class RaidApp:
             else "disabled"
         )
         self.update_result_buttons()
-        self.poll_job = self.root.after(120, self.poll)
+        self.team_button.configure(state="disabled" if self.running else "normal")
+        self.refresh_signups_button.configure(
+            state="normal"
+            if not self.running and self.event_text.get("1.0", "end").strip()
+            else "disabled"
+        )
 
     def render(self):
         m = self.result["metrics"]
@@ -1910,7 +1964,17 @@ class RaidApp:
             + " · "
             + r["name"]
             + (" — Parse Night" if r.get("parse_summary") else "")
-            + (" (edited)" if self.result.get("manual_edit") else "")
+            + (
+                " (signups refreshed)"
+                if self.result.get("refreshed_at")
+                else " (team roster)"
+                if self.result.get("team_source") and self.result.get("loaded_as_is")
+                else " (team roster, edited)"
+                if self.result.get("team_source")
+                else " (edited)"
+                if self.result.get("manual_edit")
+                else ""
+            )
         )
         clear_tree(self.party_tree)
         clear_tree(self.effect_tree)
@@ -2050,67 +2114,34 @@ class RaidApp:
 
     def export_report(self):
         if not self.result:
-            messagebox.showinfo("No report", "Build a schedule first.")
+            messagebox.showinfo("No report", "Build a schedule first.", parent=self.root)
             return
         p = filedialog.asksaveasfilename(
             defaultextension=".txt",
             initialfile="raid_results.txt",
             filetypes=[("Text report", "*.txt")],
+            parent=self.root,
         )
         if p:
             try:
                 Path(p).write_text(self.report_content(), encoding="utf-8")
                 self.status.set("Report saved.")
             except OSError as e:
-                messagebox.showerror("Could not save", str(e))
+                messagebox.showerror("Could not save", str(e), parent=self.root)
 
     def copy_report(self):
         if not self.result:
-            messagebox.showinfo("No report", "Build a schedule first.")
+            messagebox.showinfo("No report", "Build a schedule first.", parent=self.root)
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.report_content())
         self.status.set("Report copied.")
 
-    def export_csv(self):
-        if not signup_profiles.CSV_ENABLED:
-            return
-        if not self.result:
-            messagebox.showinfo("No schedule", "Build a schedule first.")
-            return
-        p = filedialog.asksaveasfilename(
-            defaultextension=".csv",
-            initialfile="player_schedule.csv",
-            filetypes=[("CSV", "*.csv")],
-        )
-        if p:
-            try:
-                with open(p, "w", newline="", encoding="utf-8-sig") as f:
-                    w = csv.writer(f)
-                    w.writerow(["Player", "Tuesday", "Sunday", "Both"])
-                    for r in self.result["players"]:
-                        # Avoid formula interpretation if opened in a spreadsheet.
-                        name = r["name"]
-                        name = (
-                            "'" + name
-                            if name.startswith(("=", "+", "-", "@", "\t", "\r"))
-                            else name
-                        )
-                        w.writerow(
-                            [
-                                name,
-                                r["nights"].get("n1", ""),
-                                r["nights"].get("n2", ""),
-                                "Yes" if r["both"] else "No" if r["both_possible"] else "N/A",
-                            ]
-                        )
-                self.status.set("Player schedule exported.")
-            except OSError as e:
-                messagebox.showerror("Could not save", str(e))
-
     def close(self):
         if self.running:
-            if not messagebox.askyesno("Solver running", "Cancel the current run and close?"):
+            if not messagebox.askyesno(
+                "Solver running", "Cancel the current run and close?", parent=self.root
+            ):
                 return
             self.cancel()
             if self.process:
@@ -2124,9 +2155,56 @@ class RaidApp:
         self.root.destroy()
 
 
+WORKER_FLAG = "--worker"
+
+
+def worker_command(exe, request_file, frozen=FROZEN):
+    """Command line for the solver process: the packaged program re-launches itself."""
+    if frozen:
+        return [str(exe), WORKER_FLAG, str(request_file)]
+    return [str(exe), "-u", str(APP_DIR / "raid_gui_worker.py"), str(request_file)]
+
+
+def packaged_selftest():
+    """Run by the build scripts on the finished .exe; writes selftest_result.txt beside it."""
+    lines, ok = [], True
+    try:
+        request = Path(tempfile.mkdtemp(prefix="raid-selftest-")) / "unused.json"
+        done = subprocess.run(
+            [sys.executable, WORKER_FLAG, "--selftest", str(request)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        reply = json.loads(done.stdout.strip().splitlines()[-1])
+        lines.append(f"worker: {reply}")
+        ok = done.returncode == 0 and reply.get("kind") == "selftest" and reply["data"]["solved"]
+        tk.Tcl().eval("info patchlevel")  # the Tcl/Tk runtime is inside the build
+        lines.append(f"data folder: {DATA_DIR}")
+    except Exception:  # noqa: BLE001
+        ok = False
+        lines.append(traceback.format_exc())
+    lines.append("SELFTEST " + ("PASSED" if ok else "FAILED"))
+    text = "\n".join(lines)
+    (ROOT / "selftest_result.txt").write_text(text, encoding="utf-8")
+    print(text)
+    return 0 if ok else 1
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == WORKER_FLAG:
+        import raid_gui_worker
+
+        sys.argv = [sys.argv[0], *sys.argv[2:]]
+        raise SystemExit(raid_gui_worker.main())
+    if "--selftest" in sys.argv[1:]:
+        raise SystemExit(packaged_selftest())
+    raid_log.install()
     root = tk.Tk()
-    RaidApp(root)
+    app = RaidApp(root)
+    root.report_callback_exception = lambda *error: app.report_error("Window action", error)
     root.mainloop()
 
 

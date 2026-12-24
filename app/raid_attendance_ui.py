@@ -5,7 +5,13 @@ from datetime import date
 from tkinter import ttk
 
 import raid_attendance as attendance
-from raid_attendance_view import visible_weeks, week_label, week_raids
+from raid_attendance_view import (
+    visible_weeks,
+    week_label,
+    week_raids,
+    week_single_raid,
+    week_unrostered,
+)
 from raid_gui_layout import fit_window, scroll_tree, wrap_label
 
 
@@ -129,6 +135,7 @@ class AttendanceDialog:
             )
             return
         raids = week_raids(self.history, self.weeks[index])
+        unrostered = week_unrostered(self.history, self.weeks[index])
         nights = {}
         for raid in raids:
             key = (raid["date"], raid["night_key"])
@@ -146,6 +153,14 @@ class AttendanceDialog:
                 values=(f"{raid['rostered_count']}/{raid['size']}", len(raid["bench"])),
             )
             self.items[item] = raid
+        if raids:
+            item = self.raids.insert("", "end", text="Unrostered players", values=("", ""))
+            self.items[item] = {"kind": "unrostered", "players": unrostered}
+            item = self.raids.insert("", "end", text="Players in only one raid", values=("", ""))
+            self.items[item] = {
+                "kind": "single",
+                "players": week_single_raid(self.history, self.weeks[index]),
+            }
         self.status.set(
             f"{len(raids)} raids • {sum(r['rostered_count'] for r in raids)} rostered seats"
         )
@@ -163,24 +178,33 @@ class AttendanceDialog:
             self.detail.set("Select a raid")
             self.counts.set("")
             return
+        if raid.get("kind") == "single":
+            people = raid["players"]
+            self.detail.set("Players in only one raid")
+            self.counts.set(f"{len(people)} player(s) rostered in exactly one raid this week")
+            for person in people:
+                where = person["raid"] + (f" ({person['date']})" if person["date"] else "")
+                self.members.insert("", "end", values=(person["name"], where))
+            return
+        if raid.get("kind") == "unrostered":
+            people = raid["players"]
+            self.detail.set("Unrostered players")
+            self.counts.set(
+                f"{len(people)} signed up this week but not in any raid"
+                if people
+                else "Everyone who signed up this week is rostered"
+            )
+            for person in people:
+                detail = person["status"].title()
+                if person["raids"]:
+                    detail += f" ({person['raids']})"
+                self.members.insert("", "end", values=(person["name"], detail))
+            return
         self.detail.set(raid["name"])
         self.counts.set(
             f"{raid['rostered_count']}/{raid['size']} seats • {len(raid['bench'])} on event bench"
         )
-        last_party = object()
-        for member in raid["members"]:
-            if member["party"] != last_party:
-                last_party = member["party"]
-                self.members.insert(
-                    "",
-                    "end",
-                    values=(
-                        f"Party {last_party}"
-                        if last_party is not None
-                        else "Roster (party not recorded)",
-                        "",
-                    ),
-                )
+        for member in sorted(raid["members"], key=lambda m: m["name"].casefold()):
             detail = " / ".join(
                 x for x in (member["role"].title(), member["class"], member["spec"]) if x
             )
@@ -194,11 +218,3 @@ class AttendanceDialog:
                     "PUGs or unverified identities",
                 ),
             )
-        if raid["bench"]:
-            self.members.insert("", "end", values=("Event bench", "Signup status"))
-            for member in raid["bench"]:
-                self.members.insert("", "end", values=(member["name"], member["status"].title()))
-        if raid["elsewhere"]:
-            self.members.insert("", "end", values=("Assigned elsewhere", "Other roster"))
-            for member in raid["elsewhere"]:
-                self.members.insert("", "end", values=(member["name"], member["assignment"]))

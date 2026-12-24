@@ -6,8 +6,7 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-import raid_signup_profiles as signup_profiles
-from raid_paths import DATA_DIR, FIXTURE_DIR, migrate_local_file
+from raid_paths import DATA_DIR, migrate_local_file
 from raid_signup_profiles import SIGNED
 from raid_wcl import (
     character_id,
@@ -20,7 +19,7 @@ from raid_wcl import (
 )
 
 PROFILE_PATH = DATA_DIR / "player_profiles.json"
-SOURCES = ("raid-helper", "csv", "demo")
+SOURCE = "raid-helper"  # the only signup source; names the section in the saved file
 SPEC_OPTIONS = {
     "tank": {"warrior": ("protection",), "paladin": ("protection",), "druid": ("feral",)},
     "healer": {
@@ -43,24 +42,9 @@ SPEC_OPTIONS = {
 }
 
 
-def active_sources():
-    return SOURCES if signup_profiles.CSV_ENABLED else ("raid-helper",)
-
-
 def require_active_source(source):
-    if source not in active_sources():
+    if source != SOURCE:
         raise ValueError("Use Raid-Helper player profiles.")
-
-
-def source_for(mode, csv_path=""):
-    signup_profiles.require_signup_mode(mode)
-    if mode != "csv":
-        return "raid-helper"
-    return (
-        "demo"
-        if Path(csv_path).resolve() == (FIXTURE_DIR / "example_signups.csv").resolve()
-        else "csv"
-    )
 
 
 def normalized(row):
@@ -68,7 +52,7 @@ def normalized(row):
 
 
 def eligible_identity(row, source):
-    if source not in active_sources():
+    if source != SOURCE:
         return None
     row = normalized(row)
     uid = str(row.get("player", "")).strip().casefold()
@@ -111,9 +95,9 @@ class ProfileStore:
         self.path = (
             migrate_local_file(PROFILE_PATH.name) if Path(path) == PROFILE_PATH else Path(path)
         )
-        self.data = {s: {} for s in SOURCES}
-        self.relationships = {s: [] for s in SOURCES}
-        self.wcl_pending = {s: [] for s in SOURCES}
+        self.data = {SOURCE: {}}
+        self.relationships = {SOURCE: []}
+        self.wcl_pending = {SOURCE: []}
         self._loaded_bytes = self.path.read_bytes() if self.path.exists() else None
         if self._loaded_bytes is not None:
             doc = json.loads(self._loaded_bytes.decode("utf-8"))
@@ -124,12 +108,12 @@ class ProfileStore:
             ):
                 raise ValueError("Unrecognized player profile file format.")
             for s, records in doc["profiles"].items():
-                if s not in SOURCES or not isinstance(records, dict):
+                if not isinstance(records, dict):
                     raise ValueError("Invalid profile source.")
-                if s not in active_sources():
-                    # Keep dormant data verbatim; do not migrate or validate
-                    # individual disabled-source records during ordinary use.
-                    self.data[s] = deepcopy(records)
+                if s != SOURCE:
+                    # Left by an older version. Carry it through saves untouched.
+                    if records:
+                        self.data[s] = deepcopy(records)
                     continue
                 for uid, p in records.items():
                     if (
@@ -171,10 +155,11 @@ class ProfileStore:
             if not isinstance(saved, dict):
                 raise ValueError("Invalid saved relationships.")
             for source, pairs in saved.items():
-                if source not in SOURCES or not isinstance(pairs, list):
+                if not isinstance(pairs, list):
                     raise ValueError("Invalid relationship source.")
-                if source not in active_sources():
-                    self.relationships[source] = deepcopy(pairs)
+                if source != SOURCE:
+                    if pairs:
+                        self.relationships[source] = deepcopy(pairs)
                     continue
                 seen = set()
                 for pair in pairs:
@@ -189,13 +174,10 @@ class ProfileStore:
             if not isinstance(pending, dict):
                 raise ValueError("Invalid pending WCL character list.")
             for source, characters in pending.items():
-                if source not in SOURCES:
-                    raise ValueError("Invalid pending WCL source.")
-                self.wcl_pending[source] = (
-                    validate_report_characters(characters)
-                    if source in active_sources()
-                    else deepcopy(characters)
-                )
+                if source == SOURCE:
+                    self.wcl_pending[source] = validate_report_characters(characters)
+                elif characters:
+                    self.wcl_pending[source] = deepcopy(characters)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

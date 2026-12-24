@@ -2,9 +2,11 @@
 
 import csv
 import json
+import sys
 import tempfile
 import unittest
 from collections import Counter
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -30,42 +32,23 @@ def row(i, role, cls, spec, **marks):
         role=role,
         **{"class": cls},
         spec=spec,
-        **marks,
+        **{"profile_id_stable": "yes", **marks},
     )
 
 
-# Old coverage intentionally exercises the retained code; the release-default
-# tests below explicitly restore the disabled production setting.
-def setUpModule():
-    patch = mock.patch("raid_signup_profiles.CSV_ENABLED", True)
-    patch.start()
-    unittest.addModuleCleanup(patch.stop)
+def snapshot(rows):
+    """Signups handed straight to the worker, as a loaded team week does."""
+    return dict(rows=deepcopy(rows), event_sources={})
+
+
+def demo_rows():
+    with open(ROOT / "tests" / "fixtures" / "example_signups.csv", newline="") as f:
+        return [dict(r, profile_id_stable="yes") for r in csv.DictReader(f)]
 
 
 class RaidHelperOnly(unittest.TestCase):
-    def setUp(self):
-        patch = mock.patch("raid_signup_profiles.CSV_ENABLED", False)
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def test_legacy_input_rejected_before_open(self):
-        from player_profiles import source_for
-        from raid_gui_worker import load_signup_rows, load_wcl_signups
-        from raid_signup_profiles import read_signup_csv
-
-        request = dict(mode="csv", csv_path="not-a-file", config=config())
-        for call in (
-            lambda: read_signup_csv("not-a-file"),
-            lambda: source_for("csv", "not-a-file"),
-            lambda: load_signup_rows(request),
-            lambda: load_wcl_signups(request),
-        ):
-            with self.assertRaisesRegex(ValueError, "Raid-Helper"):
-                call()
-
     def test_legacy_profiles_preserved_but_unavailable(self):
-        from player_profiles import active_sources, eligible_identity
-        from player_profiles_ui import active_source_labels
+        from player_profiles import eligible_identity
         from raid_discord import discord_ids
         from raid_wcl import signup_targets
 
@@ -75,13 +58,11 @@ class RaidHelperOnly(unittest.TestCase):
             relations = [{"a": "old", "b": "another", "kind": "prefer"}]
             doc = dict(
                 version=1,
-                profiles={"csv": legacy, "demo": legacy},
-                relationships={"csv": relations, "demo": relations},
+                profiles={"csv": legacy, "demo": legacy, "empty": {}},
+                relationships={"csv": relations, "demo": relations, "empty": []},
             )
             p.write_text(json.dumps(doc))
             store = ProfileStore(p)
-            self.assertEqual(active_sources(), ("raid-helper",))
-            self.assertEqual(active_source_labels(), {"raid-helper": "Raid-Helper"})
             r = row(1, "dps", "mage", "fire", n1_10="yes", profile_id_stable="yes")
             for source in ("csv", "demo"):
                 self.assertIsNone(eligible_identity(r, source))
@@ -94,6 +75,7 @@ class RaidHelperOnly(unittest.TestCase):
                     store.observe([r], source, config()["nights"], config()["raids"])
             store.observe([r], "raid-helper", config()["nights"], config()["raids"])
             saved = json.loads(p.read_text())
+            self.assertEqual(set(saved["profiles"]), {"raid-helper", "csv", "demo"})
             for source in ("csv", "demo"):
                 self.assertEqual(saved["profiles"][source], legacy)
                 self.assertEqual(saved["relationships"][source], relations)
@@ -116,52 +98,16 @@ class RaidHelperOnly(unittest.TestCase):
                 {"123456789012345678": "123456789012345678"},
             )
 
-    def test_cli_help_hides_legacy_path(self):
-        import contextlib
-        import io
-        import sys
-
-        output = io.StringIO()
-        with (
-            mock.patch.object(sys, "argv", ["raid_builder.py", "--help"]),
-            contextlib.redirect_stdout(output),
-        ):
-            with self.assertRaises(SystemExit) as end:
-                rb.main()
-        self.assertEqual(end.exception.code, 0)
-        self.assertNotIn("csv", output.getvalue().lower())
-        self.assertNotIn("signups]", output.getvalue().lower())
-
-    def test_export_and_browse_are_inert(self):
-        from raid_gui import RaidApp
-
-        fake = mock.Mock()
-        with (
-            mock.patch("raid_gui.filedialog.asksaveasfilename") as save,
-            mock.patch("raid_gui.filedialog.askopenfilename") as open_file,
-        ):
-            RaidApp.export_csv(fake)
-            RaidApp.choose_csv(fake)
-        save.assert_not_called()
-        open_file.assert_not_called()
-
 
 class SharedSignupNormalization(unittest.TestCase):
-    def test_csv_aliases_match_optimizer_and_wcl(self):
-        from raid_signup_profiles import SIGNED, read_signup_csv
+    def test_role_aliases_match_optimizer_and_wcl(self):
+        from raid_signup_profiles import SIGNED
         from raid_wcl import signup_targets
 
         c = config()
         rows = [row(i, "d", "mage", "fire", n1_10=mark) for i, mark in enumerate(sorted(SIGNED))]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            with path.open("w", encoding="utf-8-sig", newline="") as file:
-                writer = csv.DictWriter(file, fieldnames=rows[0])
-                writer.writeheader()
-                writer.writerows(rows)
-            self.assertEqual(read_signup_csv(path), rows)
         players = rb.players_from_rows(rows, c["nights"], c["raids"])
-        targets = signup_targets(rows, "csv", c)
+        targets = signup_targets(rows, "raid-helper", c)
         self.assertEqual({p.name for p in players if p.avail}, {uid for uid, _ in targets})
         self.assertTrue(all(target["role"] == "dps" for _, target in targets))
 
@@ -761,7 +707,7 @@ class WarcraftLogs(unittest.TestCase):
         d.window = mock.Mock()
         d.render = mock.Mock()
         d.errors = {}
-        d.source = "csv"
+        d.source = "raid-helper"
         d.targets = [
             (str(i), dict(self.target(), signup_name=f"Player {i}")) for i in range(len(records))
         ]
@@ -999,14 +945,14 @@ class WarcraftLogs(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 store = ProfileStore(Path(tmp) / "profiles.json")
                 history = [row(3, "dps", "mage", "fire", n1_10="yes")]
-                store.observe(rows + history, "csv", c["nights"], c["raids"])
-                for uid, t in signup_targets(rows + history, "csv", c):
-                    store.link_wcl("csv", uid, t, int(uid) + 120)
+                store.observe(rows + history, "raid-helper", c["nights"], c["raids"])
+                for uid, t in signup_targets(rows + history, "raid-helper", c):
+                    store.link_wcl("raid-helper", uid, t, int(uid) + 120)
                 app = SimpleNamespace(
                     root=root, profile_store=store, update_calculate_button=lambda: None
                 )
                 with mock.patch("raid_wcl_ui.load_local_credentials", return_value=("", "", "")):
-                    d = WCLDialog(app, dict(profile_source="csv", planning_rows=rows), c)
+                    d = WCLDialog(app, dict(profile_source="raid-helper", planning_rows=rows), c)
                 root.update()
                 self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
                 self.assertEqual(len(d.tree["columns"]), 5)
@@ -1017,7 +963,7 @@ class WarcraftLogs(unittest.TestCase):
                 )
                 self.assertIn("Profile only", d.tree.item("p:3", "values")[-1])
                 # The historical profile is visible but does not modify real signup targets.
-                self.assertEqual(d.week_targets, signup_targets(rows, "csv", c))
+                self.assertEqual(d.week_targets, signup_targets(rows, "raid-helper", c))
                 d.tree.selection_set("p:1")
                 selected = d.selections()
                 self.assertEqual(len(selected), 2)
@@ -1042,8 +988,8 @@ class WarcraftLogs(unittest.TestCase):
                     self.assertEqual(d.open_player_profile(SimpleNamespace(y=y + h // 2)), "break")
                 profile = opened[0]
                 root.update()
-                self.assertEqual(profile.key, ("csv", "2"))
-                self.assertEqual(profile.items[profile.tree.selection()[0]], ("csv", "2"))
+                self.assertEqual(profile.key, ("raid-helper", "2"))
+                self.assertEqual(profile.items[profile.tree.selection()[0]], ("raid-helper", "2"))
                 self.assertEqual(profile.window.grab_current(), profile.window)
                 self.assertIn("122", profile.parses.get("1.0", "end"))
                 self.assertFalse(d.detailed_view)
@@ -1052,7 +998,7 @@ class WarcraftLogs(unittest.TestCase):
                 profile.save()
                 profile.close()
                 root.update()
-                self.assertEqual(store.data["csv"]["2"]["notes"], "Test from WCL")
+                self.assertEqual(store.data["raid-helper"]["2"]["notes"], "Test from WCL")
                 self.assertEqual(d.window.grab_current(), d.window)
                 self.assertFalse(d.detailed_view)
                 self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
@@ -1070,14 +1016,14 @@ class WarcraftLogs(unittest.TestCase):
                 with mock.patch("raid_wcl_ui.messagebox.askyesno", return_value=True):
                     d.unlink()
                 uid, target = d.targets[selected[0]]
-                self.assertIsNone(store.wcl_record("csv", uid, target))
+                self.assertIsNone(store.wcl_record("raid-helper", uid, target))
                 uid, target = d.targets[selected[1]]
-                self.assertIsNotNone(store.wcl_record("csv", uid, target))
+                self.assertIsNotNone(store.wcl_record("raid-helper", uid, target))
                 d.toggle_view()
                 self.assertEqual(d.tree.selection(), ("p:1",))
                 # Conflict between same-class linked IDs must require detail review.
                 uid, target = d.targets[selected[0]]
-                store.link_wcl("csv", uid, target, 999)
+                store.link_wcl("raid-helper", uid, target, 999)
                 d.render()
                 with (
                     mock.patch("raid_wcl_ui.messagebox.showinfo") as warning,
@@ -1127,7 +1073,7 @@ class WarcraftLogs(unittest.TestCase):
                 with mock.patch("raid_wcl_ui.load_local_credentials", return_value=("", "", "")):
                     saved = WCLDialog(
                         app,
-                        dict(profile_source="csv", planning_rows=[]),
+                        dict(profile_source="raid-helper", planning_rows=[]),
                         c,
                         saved_only=True,
                     )
@@ -1136,7 +1082,9 @@ class WarcraftLogs(unittest.TestCase):
                     root.update_idletasks()
                     saved.close()
                     c["warcraft_logs"]["profile_import_enabled"] = False
-                    legacy = WCLDialog(app, dict(profile_source="csv", planning_rows=rows), c)
+                    legacy = WCLDialog(
+                        app, dict(profile_source="raid-helper", planning_rows=rows), c
+                    )
                     self.assertEqual(set(legacy.tree.get_children()), {"p:1", "p:2"})
                     self.assertEqual(legacy.targets, legacy.week_targets)
                     root.update_idletasks()
@@ -1159,7 +1107,7 @@ class WarcraftLogs(unittest.TestCase):
             {"character_id": 123, "score": {"character_name": "Real Name"}},
             {"character_id": 456, "score": None},
         ]
-        d.source = "csv"
+        d.source = "raid-helper"
         report = d.error_report()
         for expected in (
             "Alias",
@@ -1210,25 +1158,20 @@ class WarcraftLogs(unittest.TestCase):
         c["parse_night"] = {"enabled": True}
         r = row(1, "dps", "mage", "fire", n1_10="yes")
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            with path.open("w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=list(r))
-                w.writeheader()
-                w.writerow(r)
+            week = snapshot([r])
             req = dict(
-                mode="csv",
-                csv_path=str(path),
+                snapshot=week,
                 config=c,
                 recruits=[{"invalid": "ignored"}],
             )
             with mock.patch("raid_builder.solve", side_effect=AssertionError("No solver expected")):
                 data = load_wcl_signups(req)
-            self.assertEqual(data["profile_source"], "csv")
+            self.assertEqual(data["profile_source"], "raid-helper")
             store = ProfileStore(Path(tmp) / "profiles.json")
-            store.observe(data["planning_rows"], "csv", c["nights"], c["raids"])
-            [(uid, target)] = signup_targets(data["planning_rows"], "csv", c)
-            store.link_wcl("csv", uid, target, 123)
-            self.assertEqual(store.wcl_record("csv", uid, target)["character_id"], 123)
+            store.observe(data["planning_rows"], "raid-helper", c["nights"], c["raids"])
+            [(uid, target)] = signup_targets(data["planning_rows"], "raid-helper", c)
+            store.link_wcl("raid-helper", uid, target, 123)
+            self.assertEqual(store.wcl_record("raid-helper", uid, target)["character_id"], 123)
 
     def test_report_import_uses_shared_api_and_ranked_character_ids(self):
         from raid_wcl import API_URL, WCLError, report_code
@@ -1380,28 +1323,28 @@ class WarcraftLogs(unittest.TestCase):
             store = ProfileStore(path)
             store.observe(
                 [row(1, "dps", "mage", "fire", n1_10="yes")],
-                "csv",
+                "raid-helper",
                 c["nights"],
                 c["raids"],
             )
-            store.link_wcl("csv", "1", t, 123)
+            store.link_wcl("raid-helper", "1", t, 123)
             client, _ = self.client(self.payload())
             score = client.fetch(123, t)
             score.pop("verified_class")
-            store.save_wcl_score("csv", "1", t, 123, score)
+            store.save_wcl_score("raid-helper", "1", t, 123, score)
             reopened = ProfileStore(path)
-            record = reopened.wcl_record("csv", "1", t)
+            record = reopened.wcl_record("raid-helper", "1", t)
             self.assertEqual(record["character_id"], 123)
             self.assertIsNone(record["score"])
             client, _ = self.client(self.payload())
-            reopened.save_wcl_score("csv", "1", t, 123, client.fetch(123, t))
+            reopened.save_wcl_score("raid-helper", "1", t, 123, client.fetch(123, t))
             self.assertEqual(
-                ProfileStore(path).wcl_record("csv", "1", t)["score"]["verified_class"],
+                ProfileStore(path).wcl_record("raid-helper", "1", t)["score"]["verified_class"],
                 "mage",
             )
 
     def test_report_suggestions_only_exact_unambiguous_unlinked(self):
-        from raid_wcl import suggest_report_links
+        from raid_wcl import suggest_report_matches
 
         t = self.target()
         t["signup_name"] = "Ozzy Blinks"
@@ -1425,12 +1368,17 @@ class WarcraftLogs(unittest.TestCase):
             dict(id=801, name="ambiguous", **{"class": "mage"}),
             dict(id=900, name="Wrong class", **{"class": "warrior"}),
         ]
-        self.assertEqual(suggest_report_links(targets, chars, {}), {0: 123, 1: 123, 2: 456})
+        self.assertEqual(
+            {k: v[0] for k, v in suggest_report_matches(targets, chars, {}).items()},
+            {0: 123, 1: 123, 2: 456},
+        )
         cache = {
             "2": [dict(target=h, character_id=12, score=None)],
             "9": [dict(target=t, character_id=123, score=None)],
         }
-        self.assertEqual(suggest_report_links(targets, chars, cache), {})
+        self.assertEqual(
+            {k: v[0] for k, v in suggest_report_matches(targets, chars, cache).items()}, {}
+        )
 
     def test_report_suggestions_normalize_partial_fuzzy_and_history(self):
         from raid_wcl import suggest_report_matches
@@ -1532,31 +1480,33 @@ class WarcraftLogs(unittest.TestCase):
                     row(1, "dps", "mage", "fire", n1_10="yes", n2_20="yes"),
                     row(2, "dps", "mage", "fire", n1_10="yes"),
                 ],
-                "csv",
+                "raid-helper",
                 c["nights"],
                 c["raids"],
             )
-            store.link_wcl("csv", "1", t, 123)
+            store.link_wcl("raid-helper", "1", t, 123)
             client, _ = self.client(self.payload())
-            store.save_wcl_score("csv", "1", t, 123, client.fetch(123, t))
-            old = store.wcl_record("csv", "1", t)
+            store.save_wcl_score("raid-helper", "1", t, 123, client.fetch(123, t))
+            old = store.wcl_record("raid-helper", "1", t)
             self.assertEqual(
-                store.link_wcl_batch("csv", [("1", t, 123), ("1", t2, 123), ("2", h, 456)]),
+                store.link_wcl_batch("raid-helper", [("1", t, 123), ("1", t2, 123), ("2", h, 456)]),
                 2,
             )
-            self.assertEqual(store.wcl_record("csv", "1", t), old)
+            self.assertEqual(store.wcl_record("raid-helper", "1", t), old)
             before = path.read_bytes()
             with self.assertRaises(ValueError):
-                store.link_wcl_batch("csv", [("1", t2, 999), ("2", h, 123)])
+                store.link_wcl_batch("raid-helper", [("1", t2, 999), ("2", h, 123)])
             self.assertEqual(path.read_bytes(), before)
-            self.assertEqual(store.wcl_record("csv", "1", t2)["character_id"], 123)
+            self.assertEqual(store.wcl_record("raid-helper", "1", t2)["character_id"], 123)
             with mock.patch.object(store, "save", side_effect=OSError("disk error")):
                 with self.assertRaises(OSError):
-                    store.link_wcl_batch("csv", [("1", t, 222)])
-            self.assertEqual(store.wcl_record("csv", "1", t), old)
-            self.assertEqual(store.link_wcl_batch("csv", [("1", t, 222)]), 1)
-            self.assertIsNone(store.wcl_record("csv", "1", t)["score"])
-            self.assertEqual(ProfileStore(path).wcl_record("csv", "2", h)["character_id"], 456)
+                    store.link_wcl_batch("raid-helper", [("1", t, 222)])
+            self.assertEqual(store.wcl_record("raid-helper", "1", t), old)
+            self.assertEqual(store.link_wcl_batch("raid-helper", [("1", t, 222)]), 1)
+            self.assertIsNone(store.wcl_record("raid-helper", "1", t)["score"])
+            self.assertEqual(
+                ProfileStore(path).wcl_record("raid-helper", "2", h)["character_id"], 456
+            )
 
     def test_saved_profiles_candidates_without_weekly_signups(self):
         import raid_parse
@@ -1652,9 +1602,7 @@ class WarcraftLogs(unittest.TestCase):
         app.wcl_week_signups = None
         app.wcl_signup_request.return_value = dict(
             operation="load_wcl_signups",
-            mode="events",
             events=[],
-            csv_path="",
             config=config(),
         )
         with mock.patch("raid_wcl_ui.WCLDialog") as dialog:
@@ -1940,7 +1888,7 @@ class WarcraftLogs(unittest.TestCase):
         d.targets = [("1", self.target())]
         d.store = mock.Mock()
         d.store.wcl_cache.return_value = {"1": [{"character_id": 123, "score": None}]}
-        d.source = "csv"
+        d.source = "raid-helper"
         d.selections = mock.Mock(return_value=[0])
         d.confirm_link = mock.Mock()
         resolved = dict(id=123, name="Ozzy Blinks", region="US", server="normal")
@@ -1969,9 +1917,7 @@ class WarcraftLogs(unittest.TestCase):
         app.wcl_week_signups = None
         req = dict(
             operation="load_wcl_signups",
-            mode="events",
             events=["123"],
-            csv_path="",
             config=config(),
         )
         app.wcl_signup_request.return_value = req
@@ -1986,9 +1932,7 @@ class WarcraftLogs(unittest.TestCase):
         app.wcl_week_signups = None
         req = dict(
             operation="load_wcl_signups",
-            mode="events",
             events=["123"],
-            csv_path="",
             config=config(),
         )
         data = dict(
@@ -2023,9 +1967,7 @@ class WarcraftLogs(unittest.TestCase):
         app.wcl_week_signups = None
         req = dict(
             operation="load_wcl_signups",
-            mode="events",
             events=["123"],
-            csv_path="",
             config=config(),
         )
         data = dict(planning_rows=[], profile_source="raid_helper")
@@ -2093,18 +2035,18 @@ class WarcraftLogs(unittest.TestCase):
             store = ProfileStore(path)
             r = row(1, "dps", "mage", "fire", n1_10="yes")
             r["character"] = "Alias"
-            store.observe([r], "csv", c["nights"], c["raids"])
-            self.assertIsNone(store.wcl_record("csv", "1", t))
-            store.link_wcl("csv", "1", t, 123)
+            store.observe([r], "raid-helper", c["nights"], c["raids"])
+            self.assertIsNone(store.wcl_record("raid-helper", "1", t))
+            store.link_wcl("raid-helper", "1", t, 123)
             client, _ = self.client(self.payload())
             score = client.fetch(123, t)
-            store.save_wcl_score("csv", "1", t, 123, score)
+            store.save_wcl_score("raid-helper", "1", t, 123, score)
             store = ProfileStore(path)
-            self.assertEqual(store.wcl_record("csv", "1", t)["score"]["median"], 72.3)
-            self.assertIsNone(store.wcl_record("csv", "1", self.target(raid="20")))
-            self.assertIsNone(store.wcl_record("csv", "1", self.target(spec="frost")))
+            self.assertEqual(store.wcl_record("raid-helper", "1", t)["score"]["median"], 72.3)
+            self.assertIsNone(store.wcl_record("raid-helper", "1", self.target(raid="20")))
+            self.assertIsNone(store.wcl_record("raid-helper", "1", self.target(spec="frost")))
             store.update(
-                "csv",
+                "raid-helper",
                 "1",
                 label="Player",
                 rank="",
@@ -2112,13 +2054,13 @@ class WarcraftLogs(unittest.TestCase):
                 confirmed={},
                 low_priority=True,
             )
-            self.assertEqual(store.wcl_record("csv", "1", t)["score"]["median"], 72.3)
-            store.link_wcl("csv", "1", t, 456)
-            self.assertIsNone(store.wcl_record("csv", "1", t)["score"])
+            self.assertEqual(store.wcl_record("raid-helper", "1", t)["score"]["median"], 72.3)
+            store.link_wcl("raid-helper", "1", t, 456)
+            self.assertIsNone(store.wcl_record("raid-helper", "1", t)["score"])
             with self.assertRaises(ValueError):
-                store.save_wcl_score("csv", "1", t, 123, score)
-            store.unlink_wcl("csv", "1", t)
-            self.assertIsNone(ProfileStore(path).wcl_record("csv", "1", t))
+                store.save_wcl_score("raid-helper", "1", t, 123, score)
+            store.unlink_wcl("raid-helper", "1", t)
+            self.assertIsNone(ProfileStore(path).wcl_record("raid-helper", "1", t))
             self.assertNotIn("test-token", path.read_text())
 
 
@@ -2171,7 +2113,7 @@ class ParseNight(unittest.TestCase):
         import raid_parse as parse
 
         records = parse.restrict_records(
-            self.rows, "csv", self.c, self.cache if cache is None else cache
+            self.rows, "raid-helper", self.c, self.cache if cache is None else cache
         )
         return rb.players_from_rows(
             self.rows, self.c["nights"], self.c["raids"], parse_records=records
@@ -2228,7 +2170,8 @@ class ParseNight(unittest.TestCase):
         self.assertEqual(parse.points(self.players({})[0], "tank", mode), 500)
         self.assertEqual(len(p.parse_records), 1)
         self.assertEqual(parse.restrict_records(self.rows, "demo", self.c, self.cache), {})
-        self.assertEqual(parse.restrict_records(self.rows, "raid-helper", self.c, self.cache), {})
+        unverified = [dict(r, profile_id_stable="no") for r in self.rows]
+        self.assertEqual(parse.restrict_records(unverified, "raid-helper", self.c, self.cache), {})
         self.assertEqual(parse.points(p, "tank", dict(mode, metric="best")), 50)
 
     def test_off_is_unchanged_and_missing_scores_rejected(self):
@@ -2243,13 +2186,9 @@ class ParseNight(unittest.TestCase):
     def test_worker_uses_saved_snapshot_without_lookup(self):
         self.rows = self.rows[:10]
         self.cache = {k: v for k, v in self.cache.items() if int(k) < 10}
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "week.csv"
-            with path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(self.rows[0]))
-                writer.writeheader()
-                writer.writerows(self.rows)
-            request = dict(config=self.c, mode="csv", csv_path=str(path), wcl_cache=self.cache)
+        with tempfile.TemporaryDirectory():
+            week = snapshot(self.rows)
+            request = dict(config=self.c, snapshot=week, wcl_cache=self.cache)
             with mock.patch(
                 "raid_wcl.WCLClient.fetch",
                 side_effect=AssertionError("Unexpected network lookup"),
@@ -2322,7 +2261,6 @@ class LowRosterPriority(unittest.TestCase):
             store.update("raid-helper", "4", **fields, low_priority=True)
             store = ProfileStore(path)
             self.assertEqual(store.low_priority_ids("raid-helper"), ["4"])
-            self.assertEqual(store.low_priority_ids("csv"), [])
             later = row(4, "dps", "warlock", "destruction", n2_20="yes", profile_id_stable="yes")
             later["character"] = "Alt"
             store.observe([later], "raid-helper", c["nights"], c["raids"])
@@ -2407,12 +2345,10 @@ class LowRosterPriority(unittest.TestCase):
 
         c = self.c
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            path.touch()
             store = ProfileStore(Path(tmp) / "profiles.json")
-            store.observe(self.rows(n1_10="yes"), "csv", c["nights"], c["raids"])
+            store.observe(self.rows(n1_10="yes"), "raid-helper", c["nights"], c["raids"])
             store.update(
-                "csv",
+                "raid-helper",
                 "4",
                 label="",
                 rank="",
@@ -2430,9 +2366,7 @@ class LowRosterPriority(unittest.TestCase):
             app.adaptive.get.return_value = True
             app.cross_role.get.return_value = True
             app.tentative.get.return_value = True
-            app.mode.get.return_value = "csv"
-            app.csv_path.get.return_value = str(path)
-            app.event_text.get.return_value = ""
+            app.event_text.get.return_value = "123456789012345678"
             app.relationship_budget.get.return_value = "40"
             app.relationship_enabled.get.return_value = False
             app.use_profiles.get.return_value = False
@@ -2447,67 +2381,16 @@ class LowRosterPriority(unittest.TestCase):
             app.bench_rotation_enabled.get.return_value = True
             self.assertTrue(RaidApp.request(app)["config"]["bench_rotation_enabled"])
 
-    def test_cli_loads_flags_and_can_disable_profiles(self):
-        import contextlib
-        import io
-        import sys
-
-        c = self.c
-        rows = self.rows(n1_10="yes")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            cfg = Path(tmp) / "config.json"
-            cfg.write_text(json.dumps(c))
-            with path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
-            store = ProfileStore(Path(tmp) / "profiles.json")
-            store.observe(rows, "csv", c["nights"], c["raids"])
-            store.update("csv", "4", label="", rank="", notes="", confirmed={}, low_priority=True)
-            args = [
-                "raid_builder",
-                str(path),
-                "--config",
-                str(cfg),
-                "--buffs",
-                str(ROOT / "config" / "buffs.json"),
-                "--player-profiles",
-                str(store.path),
-            ]
-            for disabled in (False, True):
-                with (
-                    mock.patch.object(
-                        sys,
-                        "argv",
-                        args + (["--no-player-profiles"] if disabled else []),
-                    ),
-                    mock.patch.object(rb, "solve", return_value={}) as solve,
-                    mock.patch.object(rb, "report"),
-                    contextlib.redirect_stdout(io.StringIO()),
-                ):
-                    rb.main()
-                players = solve.call_args.args[0]
-                self.assertEqual(
-                    [p.name for p in players if p.low_priority],
-                    [] if disabled else ["4"],
-                )
-
     def test_worker_snapshot_editor_swap_and_export_privacy(self):
         from raid_discord import messages
 
         c = self.c
         rows = self.rows(extra=True, n1_10="yes")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            with path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
+        with tempfile.TemporaryDirectory():
+            week = snapshot(rows)
             q = dict(
                 config=c,
-                mode="csv",
-                csv_path=str(path),
+                snapshot=week,
                 recruits=[],
                 low_priority_ids=["4", "unknown"],
             )
@@ -2679,19 +2562,6 @@ class ExactPartyBuffs(unittest.TestCase):
 
 
 class GuiLayout(unittest.TestCase):
-    def test_signup_source_switch_without_management_anchor(self):
-        from raid_gui import RaidApp
-
-        app = mock.Mock(spec=["mode", "events_frame", "csv_frame"])
-        app.mode.get.return_value = "csv"
-        RaidApp.switch_source(app)
-        app.events_frame.pack_forget.assert_called_once()
-        app.csv_frame.pack.assert_called_once_with(fill="x", pady=(10, 0))
-        app.mode.get.return_value = "events"
-        RaidApp.switch_source(app)
-        app.csv_frame.pack_forget.assert_called_once()
-        app.events_frame.pack.assert_called_once_with(fill="both", expand=True, pady=(10, 0))
-
     def test_result_windows_and_warning_count(self):
         from raid_gui import RaidApp
 
@@ -2946,7 +2816,7 @@ class GuiLayout(unittest.TestCase):
             )
             app = SimpleNamespace(
                 root=root,
-                result=dict(rosters=[raid], planning_rows=rows, profile_source="csv"),
+                result=dict(rosters=[raid], planning_rows=rows, profile_source="raid-helper"),
                 last_successful_request=dict(config=c, cross_role=True),
             )
             board = VisualRosterEditorDialog(app)
@@ -3043,7 +2913,9 @@ class GuiLayout(unittest.TestCase):
             board.reset()
             self.assertIn(("5", "dps"), board.editor.layout[b])
             board.window.destroy()
-            rows[0]["discord_id"] = "123456789012345670"
+            ping = "123456789012345670"
+            for person in (rows[0], *(m for m in members if m["player_id"] == "0")):
+                person["player" if "player" in person else "player_id"] = ping
             export = DiscordExportDialog(app)
             root.update_idletasks()
             root.update()
@@ -3053,7 +2925,7 @@ class GuiLayout(unittest.TestCase):
             self.assertEqual(export.preview.get("1.0", "end-1c"), "<@123456789012345670>")
             export.copy_message_button.invoke()
             self.assertEqual(root.clipboard_get(), "<@123456789012345670>")
-            rows[0].pop("discord_id")
+            rows[0]["profile_id_stable"] = "no"
             export.refresh()
             self.assertEqual(export.preview.get("1.0", "end-1c"), "")
             self.assertEqual(str(export.copy_message_button.cget("state")), "disabled")
@@ -3107,6 +2979,7 @@ class GuiLayout(unittest.TestCase):
             from raid_editor_ui import RosterEditorDialog
             from raid_gui import RaidApp
             from raid_helper_draft_ui import RaidHelperDraftDialog
+            from raid_team_ui import TeamDialog
             from raid_visual_editor_ui import VisualRosterEditorDialog
         except ImportError as e:
             self.skipTest(f"Tkinter unavailable: {e}")
@@ -3237,6 +3110,7 @@ class GuiLayout(unittest.TestCase):
                         "Full report…",
                         "Discord export…",
                         "Edit raid rosters…",
+                        "Team rosters…",
                     ],
                 )
                 self.assertTrue(all(b.instate(["disabled"]) for b in app.result_buttons))
@@ -3295,7 +3169,7 @@ class GuiLayout(unittest.TestCase):
                 app.result = dict(
                     rosters=[raid],
                     planning_rows=rows,
-                    profile_source="csv",
+                    profile_source="raid-helper",
                     players=[],
                     metrics=dict(
                         raids=1,
@@ -3322,7 +3196,7 @@ class GuiLayout(unittest.TestCase):
                 check_visible(app.party_tree, root)
                 self.assertGreaterEqual(app.party_tree.winfo_height(), 85)
                 for name, display, labels in (
-                    ("players", app.player_tree, ["Export CSV…", "Close"]),
+                    ("players", app.player_tree, ["Close"]),
                     ("signup_warnings", app.signup_warning_text, ["Close"]),
                     (
                         "report",
@@ -3366,12 +3240,31 @@ class GuiLayout(unittest.TestCase):
                             "Undo",
                             "Reset draft",
                             "Apply changes",
+                            "Save proposal…",
                             "Discard / close",
                         ],
                     ),
                     (
                         RosterEditorDialog,
-                        ["Undo", "Reset draft", "Apply changes", "Discard / close"],
+                        [
+                            "Undo",
+                            "Reset draft",
+                            "Apply changes",
+                            "Save proposal…",
+                            "Discard / close",
+                        ],
+                    ),
+                    (
+                        TeamDialog,
+                        [
+                            "Save current schedule…",
+                            "Load as schedule",
+                            "Mark as final",
+                            "Clear final",
+                            "Refresh",
+                            "Settings…",
+                            "Close",
+                        ],
                     ),
                     (
                         DiscordExportDialog,
@@ -3422,12 +3315,12 @@ class GuiLayout(unittest.TestCase):
                             check_buttons(
                                 draft.window,
                                 [
-                                    "Check / refresh",
-                                    "Sync comp (experimental)",
                                     "Publish Confirm / Cancel",
                                     "Back to export",
                                 ],
                             )
+                            self.assertFalse(draft.check_btn.winfo_ismapped())
+                            self.assertFalse(draft.sync_btn.winfo_ismapped())
                             self.assertFalse(draft.save_btn.winfo_ismapped())
                             self.assertFalse(draft.open_btn.winfo_ismapped())
                             self.assertTrue(draft.save_btn.instate(["disabled"]))
@@ -3555,7 +3448,7 @@ class LockoutOverride(unittest.TestCase):
         ed.move("14", bench, tue, "4", resolve_conflicts=True)
         self.assertEqual(len(ed.layout[sun]), 4)
         self.assertTrue(any("Earlier 10-man" in w for w in ed.current["warnings"]))
-        with self.assertRaisesRegex(ValueError, "Earlier 10-man"):
+        with self.assertRaisesRegex(ValueError, "Earlier 10-man|Incomplete roster"):
             ed.result()
         ed.undo()
         self.assertFalse(ed.current["structural_warnings"])
@@ -3686,7 +3579,7 @@ class EditorApplyConfirmation(unittest.TestCase):
             (100, False),
         ):
             with self.subTest(delta=delta, approved=approved):
-                dialog = mock.Mock()
+                dialog = mock.Mock(base=None)
                 dialog.editor.baseline = {"score": 1000}
                 dialog.editor.current = {"score": 1000 + delta}
                 original = dialog.app.result
@@ -4142,7 +4035,7 @@ class WeeklyReset(unittest.TestCase):
     def test_release_and_legacy_gui_config_start_blank(self):
         from raid_gui import load_gui_config
 
-        self.assertEqual(config()["raid_helper"]["events"], [])
+        self.assertNotIn("events", config()["raid_helper"])
         with tempfile.TemporaryDirectory() as tmp:
             legacy = config()
             legacy["raid_helper"]["events"] = ["old-event"]
@@ -4150,7 +4043,6 @@ class WeeklyReset(unittest.TestCase):
             path.write_text(json.dumps(legacy))
             with mock.patch("raid_gui.ROOT", Path(tmp)):
                 loaded = load_gui_config()
-            self.assertEqual(loaded["raid_helper"]["events"], [])
             self.assertEqual(loaded["weights"], legacy["weights"])
             self.assertEqual(json.loads(path.read_text()), legacy)
 
@@ -4167,7 +4059,7 @@ class WeeklyReset(unittest.TestCase):
             refs = ["test-" + str(n) for n in range(4)]
             with mock.patch("raid_gui.ROOT", root):
                 self.assertEqual(startup_event_refs(), [])
-                self.assertEqual(load_gui_config()["raid_helper"]["events"], [])
+                load_gui_config()
                 fixture.write_text(json.dumps(refs))
                 self.assertEqual(startup_event_refs(), refs)
                 fixture.unlink()
@@ -4209,13 +4101,13 @@ class WeeklyReset(unittest.TestCase):
                     row("one", "tank", "warrior", "protection", n1_10="yes"),
                     row("two", "dps", "mage", "fire", n1_10="yes"),
                 ],
-                "csv",
+                "raid-helper",
                 app.cfg["nights"],
                 app.cfg["raids"],
             )
-            store.set_relationship("csv", "one", "two", "friend")
+            store.set_relationship("raid-helper", "one", "two", "friend")
             store.update(
-                "csv",
+                "raid-helper",
                 "one",
                 label="",
                 rank="",
@@ -4229,8 +4121,8 @@ class WeeklyReset(unittest.TestCase):
                 RaidApp.reset_raid_week(app)
             self.assertIs(app.profile_store, store)
             self.assertEqual(path.read_bytes(), saved)
-            self.assertEqual(store.relationship_pairs("csv")[0]["kind"], "friend")
-            self.assertEqual(store.low_priority_ids("csv"), ["one"])
+            self.assertEqual(store.relationship_pairs("raid-helper")[0]["kind"], "friend")
+            self.assertEqual(store.low_priority_ids("raid-helper"), ["one"])
         self.assertEqual(json.dumps(app.cfg), before)
         self.assertIsNone(app.result)
         self.assertIsNone(app.last_successful_request)
@@ -4245,8 +4137,6 @@ class WeeklyReset(unittest.TestCase):
         self.assertEqual(app.recruits, [])
         app.refresh_recruits.assert_called_once()
         app.event_text.delete.assert_called_once_with("1.0", "end")
-        app.csv_path.set.assert_called_once_with("")
-        app.mode.set.assert_called_once_with("events")
         for widget in (app.raid_tree, app.party_tree, app.effect_tree, app.player_tree):
             widget.delete.assert_called_once_with("old")
         for metric in app.metrics.values():
@@ -4336,7 +4226,7 @@ class SharedSolver(unittest.TestCase):
             ("tank", "druid", "feral"),
             ("healer", "priest", "holy"),
             ("healer", "shaman", "restoration"),
-        ] + [("dps", "mage", "fire")] * 5
+        ] + [("dps", "mage", "fire")] * 6
         players = rb.players_from_rows(
             [row(i, r, cl, s, n1_10="yes") for i, (r, cl, s) in enumerate(roles)],
             c["nights"],
@@ -4358,7 +4248,7 @@ class SharedSolver(unittest.TestCase):
             ["Raids", "Parties", "Relationships"],
         )
         self.assertTrue(all(p["workers"] == 1 for p in result["solver_passes"]))
-        self.assertEqual(len(result["slots"]["n1", "10"]), 9)
+        self.assertEqual(len(result["slots"]["n1", "10"]), 10)
         c["relationships"]["enabled"] = False
         progress.clear()
         result = rb.solve(
@@ -4685,6 +4575,116 @@ class AttendanceHistory(unittest.TestCase):
         self.assertEqual({p["name"] for p in first["elsewhere"]}, {c, d})
         self.assertTrue(any("2026-12-27" in p["assignment"] for p in first["elsewhere"]))
 
+    def test_attendance_unrostered_players_and_alphabetical_roster(self):
+        import tkinter as tk
+
+        from raid_attendance import export_snapshot, record_export
+        from raid_attendance_ui import AttendanceDialog
+        from raid_attendance_view import week_raids, week_unrostered
+
+        d = self.ids[3]
+        week, snapshot = export_snapshot(self.schedule())
+        history = {"weeks": {week: snapshot}}
+        unrostered = week_unrostered(history, week)
+        names = [p["name"] for p in unrostered]
+        self.assertIn(d, names)
+        self.assertEqual(names, sorted(names, key=str.casefold))
+        rostered = {m["name"] for r in week_raids(history, week) for m in r["members"]}
+        self.assertFalse(rostered & set(names))
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No graphical display: {exc}")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "attendance_history.json"
+                record_export(self.schedule(), path)
+                with mock.patch("raid_attendance.ATTENDANCE_PATH", path):
+                    dialog = AttendanceDialog(mock.Mock(root=root))
+                    root.update()
+                    pseudo = [i for i, r in dialog.items.items() if r.get("kind") == "unrostered"]
+                    self.assertEqual(len(pseudo), 1)
+                    self.assertEqual(dialog.raids.parent(pseudo[0]), "")
+                    first = pseudo[0]
+                    dialog.raids.selection_set(first)
+                    dialog.show_raid()
+                    self.assertEqual(dialog.detail.get(), "Unrostered players")
+                    shown = [
+                        dialog.members.item(i, "values")[0] for i in dialog.members.get_children()
+                    ]
+                    self.assertEqual(shown, [p["name"] for p in dialog.items[first]["players"]])
+                    self.assertIn(d, shown)
+                    raid = next(i for i, r in dialog.items.items() if "kind" not in r)
+                    dialog.raids.selection_set(raid)
+                    dialog.show_raid()
+                    rows = [
+                        dialog.members.item(i, "values")[0] for i in dialog.members.get_children()
+                    ]
+                    self.assertFalse(any(v.startswith("Party") or v == "Event bench" for v in rows))
+                    people = [v for v in rows if "untracked" not in v]
+                    self.assertEqual(people, sorted(people, key=str.casefold))
+                    dialog.window.destroy()
+        finally:
+            root.destroy()
+
+    def test_single_raid_players_with_the_same_name_are_kept_apart(self):
+        from raid_attendance_view import week_single_raid
+
+        def raid(night, kind, ids):
+            return dict(
+                night_key=night,
+                raid_type=kind,
+                run=1,
+                name=f"{kind}-man",
+                size=10,
+                cancelled=False,
+                rostered_count=len(ids),
+                attendee_ids=ids,
+            )
+
+        snap = dict(
+            events={},
+            players={i: dict(name="Bob", signups=[]) for i in ("1", "2")},
+            raids=[raid("n1", "10", ["1"]), raid("n2", "20", ["2"])],
+        )
+        singles = week_single_raid({"weeks": {"2026-12-22": snap}}, "2026-12-22")
+        self.assertEqual(
+            [(p["name"], p["raid"]) for p in singles],
+            [("Bob", "10-man — Raid 1"), ("Bob", "20-man")],
+        )
+
+    def test_attendance_players_in_only_one_raid(self):
+        from raid_attendance import export_snapshot
+        from raid_attendance_view import week_raids, week_single_raid
+
+        week, snapshot = export_snapshot(self.schedule())
+        history = {"weeks": {week: snapshot}}
+        singles = week_single_raid(history, week)
+        names = [p["name"] for p in singles]
+        self.assertEqual(names, sorted(names, key=str.casefold))
+        counts = {}
+        for raid in week_raids(history, week):
+            for member in raid["members"]:
+                counts[member["name"]] = counts.get(member["name"], 0) + 1
+        self.assertEqual(set(names), {n for n, c in counts.items() if c == 1})
+        self.assertTrue(all(p["raid"] for p in singles))
+
+    def test_attendance_tentative_signups_do_not_count_as_unrostered(self):
+        from raid_attendance import export_snapshot
+        from raid_attendance_view import week_unrostered
+
+        d = self.ids[3]
+        week, snapshot = export_snapshot(self.schedule())
+        history = {"weeks": {week: snapshot}}
+        self.assertIn(d, [p["name"] for p in week_unrostered(history, week)])
+        person = next(p for p in snapshot["players"].values() if p["name"] == d)
+        for signup in person["signups"]:
+            signup["status"] = "tentative"
+        self.assertNotIn(d, [p["name"] for p in week_unrostered(history, week)])
+        person["signups"].append(dict(person["signups"][0], status="available"))
+        listed = {p["name"]: p for p in week_unrostered(history, week)}
+        self.assertEqual(listed[d]["status"], "available")
+
     def test_attendance_dialog_navigates_and_refreshes_exported_weeks(self):
         import tkinter as tk
 
@@ -4707,8 +4707,8 @@ class AttendanceHistory(unittest.TestCase):
                     dialog = AttendanceDialog(mock.Mock(root=root))
                     root.update()
                     self.assertEqual(dialog.weeks, ["2026-12-29", "2026-12-22"])
-                    self.assertEqual(len(dialog.raids.get_children()), 2)
-                    self.assertEqual(len(dialog.items), 3)
+                    self.assertEqual(len(dialog.raids.get_children()), 4)
+                    self.assertEqual(len(dialog.items), 5)
                     self.assertIn("Barrow Deeps", dialog.detail.get())
                     self.assertEqual(path.read_bytes(), original)
                     dialog.previous.invoke()
@@ -4721,7 +4721,7 @@ class AttendanceHistory(unittest.TestCase):
                     updated = path.read_bytes()
                     dialog.refresh()
                     self.assertEqual(dialog.weeks, ["2026-12-22"])
-                    self.assertEqual(len(dialog.items), 3)
+                    self.assertEqual(len(dialog.items), 5)
                     self.assertEqual(path.read_bytes(), updated)
                     dialog.window.destroy()
         finally:
@@ -5094,15 +5094,15 @@ class DiscordAndDiagnosis(unittest.TestCase):
             [" ".join(f"<@{uid}>" for i, uid in enumerate(ids) if i not in (1, 2))],
         )
         self.assertEqual(messages(dict(profile_source="raid-helper", planning_rows=[]), raid), [""])
-        self.assertEqual(discord_ids(dict(profile_source="csv", planning_rows=rows)), {})
+        self.assertEqual(discord_ids(dict(profile_source="other", planning_rows=rows)), {})
         self.assertEqual(
             discord_ids(
                 dict(
-                    profile_source="csv",
+                    profile_source="raid-helper",
                     planning_rows=[dict(player="abc", discord_id=ids[0])],
                 )
             ),
-            {"abc": ids[0]},
+            {},
         )
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "image.png"
@@ -5244,18 +5244,18 @@ class AdditionalRaidRecruitment(unittest.TestCase):
     def test_twenty_man_cheaper_and_rebuild(self):
         c = config()
         rows, rosters, players = self.make_players(
-            c, [("n1", "10", self.SMALL, True), ("n2", "20", self.LARGE[:17], False)]
+            c, [("n1", "10", self.SMALL, True), ("n2", "20", self.LARGE[:19], False)]
         )
         plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
         self.assertTrue(plan["minimum_proven"])
-        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("20", "n2", 18))
+        self.assertEqual((plan["raid_type"], plan["night"]), ("20", "n2"))
         self.assertEqual(len(plan["recruits"]), 1)
         self.assertTrue(plan["recruits"][0]["name"].startswith("PUG "))
         self.assertIn("1 PUG", plan["message"])
         self.assertIn("PUGs added to the list.", plan["message"])
         self.assertEqual(plan["recruits"][0]["availability"], ["n2_20"])
         self.assertIn("Extra 20-man", plan["message"])
-        self.assertIn("18/20", plan["message"])
+        self.assertIn("20 seats", plan["message"])
         validate_recruits(plan["recruits"], rows)
         players = rb.players_from_rows(rows, c["nights"], c["raids"])
         c["solver"]["time_limit_seconds"] = 5
@@ -5266,7 +5266,7 @@ class AdditionalRaidRecruitment(unittest.TestCase):
             {(n, result["raid_instances"][rid]["raid_type"]) for n, rid in active},
             {("n1", "10"), ("n2", "20")},
         )
-        self.assertEqual(sum(len(result["slots"][slot]) for slot in active), 28)
+        self.assertEqual(sum(len(result["slots"][slot]) for slot in active), 30)
 
     def test_no_second_twenty_man_on_either_night(self):
         c = config()
@@ -5275,7 +5275,7 @@ class AdditionalRaidRecruitment(unittest.TestCase):
             [
                 ("n1", "20", self.LARGE, True),
                 ("n2", "20", self.LARGE, True),
-                ("n1", "10", self.SMALL[:9], False),
+                ("n1", "10", self.SMALL, False),
             ],
         )
         with mock.patch.object(rr, "_plan", wraps=rr._plan) as search:
@@ -5294,7 +5294,7 @@ class AdditionalRaidRecruitment(unittest.TestCase):
         rows, rosters, players = self.make_players(c, [("n1", "20", roles, False)])
         plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
         self.assertTrue(plan["minimum_proven"])
-        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("20", "n1", 20))
+        self.assertEqual((plan["raid_type"], plan["night"]), ("20", "n1"))
         self.assertEqual([r["role"] for r in plan["recruits"]], ["healer"])
         self.assertEqual(plan["recruits"][0]["availability"], ["n1_20"])
         validate_recruits(plan["recruits"], rows)
@@ -5303,11 +5303,11 @@ class AdditionalRaidRecruitment(unittest.TestCase):
         c = config()
         _, rosters, players = self.make_players(
             c,
-            [("n1", "20", self.LARGE[:19], True), ("n1", "10", self.SMALL[:8], False)],
+            [("n1", "20", self.LARGE[:19], True), ("n1", "10", self.SMALL[:9], False)],
         )
         plan = rr.calculate(players, c, rosters, lambda *a, **k: None)
         self.assertTrue(plan["minimum_proven"])
-        self.assertEqual((plan["raid_type"], plan["night"], plan["new_size"]), ("10", "n1", 9))
+        self.assertEqual((plan["raid_type"], plan["night"]), ("10", "n1"))
         self.assertEqual(
             Counter(tuple(r["availability"]) for r in plan["recruits"]),
             {("n1_20",): 1, ("n1_10",): 1},
@@ -5332,7 +5332,6 @@ class AdditionalRaidRecruitment(unittest.TestCase):
                 night=n,
                 raid_type=t,
                 capacity=size,
-                new_size=size,
                 penalty=0,
                 minimum_proven=True,
             ), rr.cp_model.OPTIMAL
@@ -5366,7 +5365,6 @@ class Relationships(unittest.TestCase):
             pairs = store.relationship_pairs("raid-helper")
             self.assertEqual(len(pairs), 1)
             self.assertEqual(pairs[0]["kind"], "avoid")
-            self.assertEqual(store.relationship_pairs("csv"), [])
             with self.assertRaises(ValueError):
                 store.set_relationship("raid-helper", "1", "1", "friend")
             rows[0]["character"] = "AnotherAlt"
@@ -5427,13 +5425,13 @@ class RaidViability(unittest.TestCase):
         output = serialize_result(rb, players, result, c, [], [], [], "", {})
         return c, players, result, output
 
-    def test_cancelled_report_uses_shared_role_aware_threshold(self):
+    def test_cancelled_report_names_the_full_raid(self):
         import contextlib
         import io
 
         c = config()
         c["nights"] = {"n1": c["nights"]["n1"]}
-        # The role minimum sum can exceed the 90% occupancy minimum.
+        # The role minimums add up to the whole raid, so every seat needs a qualified player.
         rc = dict(c["raids"]["10"], min_healers=3, run=1, raid_type="10")
         result = dict(
             slots={},
@@ -5445,8 +5443,20 @@ class RaidViability(unittest.TestCase):
         report = io.StringIO()
         with contextlib.redirect_stdout(report):
             rb.report([], result, c, [], [])
-        self.assertIn("10 role-qualified seats needed", report.getvalue())
-        self.assertNotIn("9 role-qualified seats needed", report.getvalue())
+        self.assertIn("10 role-qualified players needed", report.getvalue())
+        self.assertNotIn("9 role-qualified players needed", report.getvalue())
+
+    def test_a_raid_needs_every_seat_filled(self):
+        import raid_viability as v
+
+        c = config()
+        for key in ("10", "20"):
+            rc = dict(c["raids"][key], run=1, raid_type=key)
+            self.assertEqual({sum(vec) for vec in v.demands(rc, 1)}, {rc["size"]})
+            roles = [("tank", 1)] * rc["min_tanks"] + [("healer", 1)] * rc["min_healers"]
+            roles += [("dps", 1)] * (rc["size"] - len(roles))
+            self.assertTrue(v.ready(list(enumerate(r for r, _ in roles)), rc))
+            self.assertFalse(v.ready(list(enumerate(r for r, _ in roles[:-1])), rc))
 
     def test_dps_only_is_incomplete_not_scheduled(self):
         c, players, result, output = self.solve([("dps", "mage", "fire")] * 12)
@@ -5467,27 +5477,29 @@ class RaidViability(unittest.TestCase):
         self.assertTrue(plan["minimum_proven"])
         self.assertEqual(Counter(r["role"] for r in plan["recruits"]), {"tank": 2, "healer": 2})
 
-    def test_protect_support_and_require_nine(self):
+    def test_protect_support_and_require_full_raid(self):
         support = [("tank", "warrior", "protection")] * 2 + [("healer", "priest", "holy")] * 2
-        for dps in (4, 5, 16):
+        for dps in (4, 5, 6, 16):
             with self.subTest(dps=dps):
                 _c, _players, _result, output = self.solve(
                     support + [("dps", "mage", "fire")] * dps
                 )
-                self.assertEqual(output["metrics"]["raids"], int(dps >= 5))
-                if dps == 4:
+                self.assertEqual(output["metrics"]["raids"], int(dps >= 6))
+                if dps < 6:
                     d = next(r for r in output["rosters"] if r.get("incomplete"))
                     self.assertEqual(
                         Counter(p["role"] for p in d["draft_members"]),
-                        {"tank": 2, "healer": 2, "dps": 4},
+                        {"tank": 2, "healer": 2, "dps": dps},
                     )
-                    self.assertEqual(d["seats_needed"], 1)
-                    self.assertEqual(d["draft_vacancies"], ["dps", "flex"])
+                    self.assertEqual(d["seats_needed"], 6 - dps)
+                    if dps == 4:
+                        self.assertEqual(d["draft_vacancies"], ["dps", "flex"])
+                    self.assertFalse(d["members"])
                 else:
                     r = next(r for r in output["rosters"] if not r["cancelled"])
                     self.assertEqual(r["roles"]["tank"], 2)
                     self.assertEqual(r["roles"]["healer"], 2)
-                    self.assertGreaterEqual(len(r["members"]), 9)
+                    self.assertEqual(len(r["members"]), 10)
                     if dps == 16:
                         self.assertTrue(
                             any(r.get("incomplete") and r["run"] == 2 for r in output["rosters"])
@@ -5667,11 +5679,11 @@ class SignupPriority(unittest.TestCase):
         rows, summary, _ = rh.events_to_rows(events, c)
         players = {p.name: p for p in rb.players_from_rows(rows, c["nights"], c["raids"])}
         self.assertEqual(players["1"].signup_state("n1", "10"), "tentative")
-        self.assertFalse(players["1"].confirmed_signup("n1", "10"))
-        self.assertTrue(players["1"].confirmed_signup("n1", "20"))
+        self.assertNotEqual(players["1"].signup_state("n1", "10"), "available")
+        self.assertEqual(players["1"].signup_state("n1", "20"), "available")
         self.assertEqual(players["2"].signup_state("n1", "10"), "bench")
-        self.assertFalse(players["2"].confirmed_signup("n1", "10"))
-        self.assertTrue(players["3"].confirmed_signup("n1", "10"))
+        self.assertNotEqual(players["2"].signup_state("n1", "10"), "available")
+        self.assertEqual(players["3"].signup_state("n1", "10"), "available")
         self.assertEqual(players["4"].signup_bonus("n1", "10", c["weights"]), 500)
         self.assertEqual(players["2"].signup_bonus("n1", "10", c["weights"]), 1450)
         self.assertIn("1 bench", summary[1])
@@ -5723,7 +5735,7 @@ class SignupPriority(unittest.TestCase):
         ids = {p.name for p, r in members}
         self.assertEqual(len(ids), 10)
         self.assertEqual(ids, {"0", "1", "2", "3", "6", "7", "8", "9", "10", "11"})
-        self.assertEqual(sum(p.confirmed_signup("n1", "10") for p, r in members), 8)
+        self.assertEqual(sum(p.signup_state("n1", "10") == "available" for p, r in members), 8)
         output = serialize_result(rb, players, result, c, [], [], [], "", {})
         roster = next(r for r in output["rosters"] if not r["cancelled"])
         self.assertEqual(
@@ -5781,11 +5793,12 @@ class SignupPriority(unittest.TestCase):
             ("tank", "druid", "feral"),
             ("healer", "priest", "holy"),
             ("healer", "shaman", "restoration"),
-        ] + [("dps", "mage", "fire")] * 5
+        ] + [("dps", "mage", "fire")] * 6
+        # Night 1 can be filled without player 99; night 2 needs 99 for its tenth seat.
         rows = [
             row(i + offset, r, cl, s, **{n + "_10": "yes"})
-            for n, offset in (("n1", 0), ("n2", 10))
-            for i, (r, cl, s) in enumerate(base)
+            for n, offset, group in (("n1", 0, base), ("n2", 10, base[:9]))
+            for i, (r, cl, s) in enumerate(group)
         ]
         rows.append(
             row(
@@ -5800,7 +5813,7 @@ class SignupPriority(unittest.TestCase):
             )
         )
         _c, _players, result = self._solve(rows)
-        self.assertEqual(len(result["slots"]["n1", "10"]), 9)
+        self.assertEqual(len(result["slots"]["n1", "10"]), 10)
         self.assertEqual(len(result["slots"]["n2", "10"]), 10)
         self.assertIn("99", {p.name for p, r in result["slots"]["n2", "10"]})
         self.assertNotIn("99", {p.name for p, r in result["slots"]["n1", "10"]})
@@ -6059,23 +6072,18 @@ class RaidRules(unittest.TestCase):
             ("tank", "druid", "feral"),
             ("healer", "priest", "holy"),
             ("healer", "shaman", "restoration"),
-        ] + [("dps", "mage", "fire")] * 5
+        ] + [("dps", "mage", "fire")] * 6
         rows = [
             row(i, r, cl, s, n1_10="yes", n1_20="ABSENT" if i == 0 else "")
             for i, (r, cl, s) in enumerate(roles)
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            with path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
+        with tempfile.TemporaryDirectory():
+            week = snapshot(rows)
             with mock.patch.object(rb, "solve", wraps=rb.solve) as shared_solve:
                 result = run(
                     dict(
                         config=c,
-                        mode="csv",
-                        csv_path=str(path),
+                        snapshot=week,
                         recruits=[],
                         cross_role=True,
                     )
@@ -6083,7 +6091,7 @@ class RaidRules(unittest.TestCase):
                 shared_solve.assert_called_once()
                 self.assertIsNotNone(shared_solve.call_args.kwargs.get("on_progress"))
         self.assertEqual(result["metrics"]["raids"], 1)
-        self.assertEqual(result["metrics"]["filled"], 9)
+        self.assertEqual(result["metrics"]["filled"], 10)
         player = next(p for p in result["players"] if p["player_id"] == "0")
         self.assertTrue(player["placed"])
         self.assertEqual(len(player["warnings"]), 1)
@@ -6154,7 +6162,6 @@ class RaidRules(unittest.TestCase):
         self.assertTrue(solvers)
         self.assertTrue(all(solver.parameters.num_workers == 1 for solver in solvers))
         self.assertTrue(plan["minimum_proven"])
-        self.assertEqual(plan["new_size"], 10)
         self.assertEqual(Counter(r["role"] for r in plan["recruits"]), {"tank": 1, "healer": 1})
         self.assertTrue(all(r["availability"] == ["n1_10"] for r in plan["recruits"]))
         validate_recruits(plan["recruits"], rows)
@@ -6167,8 +6174,7 @@ class RaidRules(unittest.TestCase):
         c["solver"]["early_stop"].update(minimum_runtime_seconds=8, patience_seconds=5)
         q = dict(
             config=c,
-            mode="csv",
-            csv_path=str(ROOT / "tests" / "fixtures" / "example_signups.csv"),
+            snapshot=snapshot(demo_rows()),
             recruits=[],
             cross_role=True,
         )
@@ -6209,12 +6215,11 @@ class RaidRules(unittest.TestCase):
         )
         plan = rr.calculate(players, c, result["rosters"], lambda *a, **k: None)
         self.assertTrue(plan["minimum_proven"])
-        self.assertEqual(len(plan["recruits"]), 9)
-        self.assertEqual(plan["new_size"], 9)
+        self.assertEqual(len(plan["recruits"]), 10)
         q["recruits"] = plan["recruits"]
         expanded = run(q)
         self.assertEqual(expanded["metrics"]["raids"], 7)
-        self.assertEqual(expanded["metrics"]["filled"], 89)
+        self.assertEqual(expanded["metrics"]["filled"], 90)
         self._check_rosters(expanded, c)
 
     def test_manual_editor_bench_and_role_validation(self):
@@ -6312,8 +6317,6 @@ class RaidRules(unittest.TestCase):
             )
             self.assertEqual(ProfileStore(path).data["raid-helper"]["5"]["rank"], "Veteran")
             self.assertEqual(len(p["observed"]), 2)
-            self.assertEqual(store.overrides("csv"), {})
-            self.assertEqual(store.overrides("demo"), {})
             overrides = restrict_overrides([later], "raid-helper", store.overrides("raid-helper"))
             player = rb.players_from_rows(
                 [later],
@@ -6378,17 +6381,12 @@ class RaidRules(unittest.TestCase):
             row(3, "dps", "shaman", "elemental", n1_10="yes"),
         ]
         rows += [row(i, "dps", "mage", "fire", n1_10="yes") for i in range(4, 10)]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "signups.csv"
-            with path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
+        with tempfile.TemporaryDirectory():
+            week = snapshot(rows)
             overrides = {"3": {"shaman": {"healer": "restoration"}}}
             q = dict(
                 config=c,
-                mode="csv",
-                csv_path=str(path),
+                snapshot=week,
                 recruits=[],
                 cross_role=True,
                 saved_offspecs=overrides,
@@ -6613,6 +6611,2308 @@ class ReadableReporting(unittest.TestCase):
         players = rb.players_from_rows(rows, cfg["nights"], cfg["raids"], allow_cross_role=True)
         self.assertEqual(players[0].for_event("n2", "20").role, "dps")
         self.assertIn("tank", players[0].for_event("n2", "20").allowed_roles())
+
+
+class TeamFixture:
+    """Two-night schedule builder shared by the team roster tests."""
+
+    TUESDAY, SUNDAY = "2026-12-22", "2026-12-27"
+    ROLES = [
+        ("tank", "warrior", "protection"),
+        ("tank", "druid", "feral"),
+        ("healer", "priest", "holy"),
+        ("healer", "shaman", "restoration"),
+    ] + [("dps", "mage", "fire")] * 6
+
+    def setUp(self):
+        import raid_team
+
+        self.team = raid_team
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = raid_team.TeamRepo(raid_team.FolderStore(self.tmp / "shared"))
+        self.week = self.TUESDAY
+
+    def build(self, sunday=True, drop=()):
+        """A Tuesday 10-man (plus a bench player) and optionally a Sunday 10-man."""
+        c = config()
+        rows, rosters = [], []
+        for night, prefix, active in (("n1", "t", True), ("n2", "s", sunday)):
+            members = []
+            for i, (role, cls, spec) in enumerate(self.ROLES):
+                pid = f"{prefix}{i}"
+                if pid in drop:
+                    continue
+                # Without the Sunday raid open, only its DPS are signed, so it stays unviable.
+                signed = active or role == "dps" or night == "n1"
+                rows.append(row(pid, role, cls, spec, **({f"{night}_10": "yes"} if signed else {})))
+                members.append(dict(player_id=pid, role=role))
+            if active:
+                rosters.append(
+                    dict(
+                        night_key=night,
+                        raid_type="10",
+                        run=1,
+                        size=10,
+                        cancelled=False,
+                        groups=[
+                            dict(number=1, members=members[:5]),
+                            dict(number=2, members=members[5:]),
+                        ],
+                    )
+                )
+        rows.append(row("x", "dps", "mage", "fire", n1_10="yes"))
+        sources = {"n1_10": dict(event_id="1", date=self.TUESDAY)}
+        if sunday:
+            sources["n2_10"] = dict(event_id="2", date=self.SUNDAY)
+        result = dict(
+            rosters=rosters,
+            planning_rows=rows,
+            event_sources=sources,
+            profile_source="raid-helper",
+            metrics=dict(
+                raids=len(rosters),
+                filled=10 * len(rosters),
+                capacity=10 * len(rosters),
+                placed=10 * len(rosters),
+                eligible=10 * len(rosters),
+                both=0,
+                both_possible=0,
+            ),
+        )
+        return RosterEditor(result, dict(config=c, cross_role=True))
+
+    def swap_in_bench(self, editor):
+        party = next(k for k, v in editor.layout.items() if ("t5", "dps") in v)
+        editor.move("x", ("n1", None, None), party, swap_pid="t5")
+
+    def seats(self, editor):
+        return {k: sorted(v) for k, v in editor.layout.items()}
+
+
+class TeamRosterSharing(TeamFixture, unittest.TestCase):
+    """Proposals shared through a common folder, then imported into another editor."""
+
+    def test_diff_rosters_classifies_every_kind_of_change(self):
+        t = self.team
+        author = self.build()
+        before = t.build_proposal(author, "A")
+        cfg = author.cfg
+        same = t.diff_rosters(before, before, cfg)
+        self.assertEqual([same["counts"][k] for k in t.CHANGE_ORDER], [0, 0, 0, 0])
+        self.assertEqual(same["players"], [])
+        self.swap_in_bench(author)
+        swapped = t.diff_rosters(before, t.build_proposal(author, "B"), cfg)
+        self.assertEqual((swapped["counts"]["new"], swapped["counts"]["dropped"]), (1, 1))
+        kinds = {p["name"]: p["kind"] for p in swapped["players"]}
+        self.assertEqual(sorted(kinds.values()), ["dropped", "new"])
+        states = [c["state"] for _, parties in swapped["raids"] for _, cs in parties for c in cs]
+        self.assertEqual((states.count("in"), states.count("out")), (1, 1))
+        self.assertEqual(swapped["score"][0], before["score"])
+        # Hand-made edits: another party, another role, another night.
+        edited = deepcopy(before)
+        rows = edited["roster"]
+        mover = next(
+            r for r in rows if r["night"] == "n1" and r["party"] == 1 and r["role"] == "dps"
+        )
+        mover["party"] = 2
+        healer = next(r for r in rows if r["role"] == "healer")
+        healer["role"] = "dps"
+        other = next(
+            r
+            for r in rows
+            if r["night"] == "n1"
+            and r["player_id"] not in (mover["player_id"], healer["player_id"])
+        )
+        other["night"], other["raid_type"] = "n2", rows[-1]["raid_type"]
+        d = t.diff_rosters(before, edited, cfg)
+        by_name = {p["name"]: p for p in d["players"]}
+        self.assertEqual(by_name[mover["name"]]["kind"], "adjusted")
+        self.assertEqual(by_name[healer["name"]]["kind"], "adjusted")
+        self.assertEqual(by_name[other["name"]]["kind"], "moved")
+        self.assertIn("party 2", by_name[mover["name"]]["after"])
+        self.assertIn("party 1", by_name[mover["name"]]["before"])
+        notes = [
+            c["note"]
+            for _, parties in d["raids"]
+            for _, cs in parties
+            for c in cs
+            if c["state"] == "role"
+        ]
+        self.assertEqual(notes, ["healer to dps"])
+
+    def test_settings_survive_restart_and_damage(self):
+        path = self.tmp / "settings.json"
+        blank = dict(name="", backend="folder", folder="", repo="", branch="", token="")
+        self.assertEqual(self.team.load_settings(path), blank)
+        self.team.save_settings("  Ceredwyn ", "C:/Shared", path)
+        self.assertEqual(
+            self.team.load_settings(path), dict(blank, name="Ceredwyn", folder="C:/Shared")
+        )
+        self.team.save_settings(
+            "Sun", "", path, backend="github", repo=" me/rosters/", token=" tok ", branch="main"
+        )
+        saved = self.team.load_settings(path)
+        self.assertEqual(
+            (saved["backend"], saved["repo"], saved["token"], saved["branch"]),
+            ("github", "me/rosters", "tok", "main"),
+        )
+        path.write_text("{ not json")
+        self.assertEqual(self.team.load_settings(path), blank)
+        path.write_text("[1, 2]")
+        self.assertEqual(self.team.load_settings(path), blank)
+        path.write_text(json.dumps(dict(name="x", backend="ftp")))
+        self.assertEqual(self.team.load_settings(path)["backend"], "folder")
+        with self.assertRaises(self.team.TeamError):
+            self.team.save_settings("x" * 100, "C:/Shared", path)
+
+    def test_configured_means_name_and_a_place_for_files(self):
+        t = self.team
+        self.assertFalse(t.is_configured(dict(name="", backend="folder", folder="x")))
+        self.assertFalse(t.is_configured(dict(name="a", backend="folder", folder="")))
+        self.assertTrue(t.is_configured(dict(name="a", backend="folder", folder="x")))
+        self.assertFalse(t.is_configured(dict(name="a", backend="github", repo="o/r", token="")))
+        self.assertTrue(t.is_configured(dict(name="a", backend="github", repo="o/r", token="t")))
+        self.assertIn("o/r", t.describe(dict(backend="github", repo="o/r")))
+
+    def test_team_code_round_trip_and_rejects_damage(self):
+        t = self.team
+        code = t.make_team_code("guild/rosters", "github_pat_ABC", "main")
+        self.assertTrue(code.startswith("RBTEAM1:"))
+        self.assertEqual(
+            t.parse_team_code("  " + code[:20] + "\n" + code[20:] + " "),  # pasted with breaks
+            dict(repo="guild/rosters", token="github_pat_ABC", branch="main"),
+        )
+        for bad in ("", "hello", "RBTEAM1:", "RBTEAM1:!!!", t.make_team_code("nope", "t")):
+            with self.assertRaises(t.TeamError, msg=bad):
+                t.parse_team_code(bad)
+
+    def test_store_never_overwrites_and_rejects_escapes(self):
+        store = self.team.FolderStore(self.tmp / "shared")
+        first = store.create("a/one.json", b"1")
+        with self.assertRaises(FileExistsError):
+            store.create("a/one.json", b"2")
+        self.assertEqual(store.read(first), b"1")
+        self.assertEqual(store.create("a/one.json", b"3", unique=True), "a/one-2.json")
+        self.assertEqual(store.create("a/one.json", b"4", unique=True), "a/one-3.json")
+        for bad in ("../x.json", "a/../../x.json", "a\\b.json", "C:/x.json", "/etc/x"):
+            with self.assertRaises(self.team.TeamError, msg=bad):
+                store.create(bad, b"x")
+        (self.tmp / "shared" / "a" / ".hidden.json").write_bytes(b"x")
+        (self.tmp / "shared" / "a" / "half.json.part").write_bytes(b"x")
+        self.assertEqual(store.listdir("a"), ["one-2.json", "one-3.json", "one.json"])
+        self.assertEqual(store.listdir("missing"), [])
+        self.assertEqual(list((self.tmp / "shared" / "a").glob(".tmp-*")), [])
+
+    def test_missing_or_unusable_folder_gives_plain_message(self):
+        with self.assertRaises(self.team.TeamError):
+            self.team.open_repo(dict(folder=""))
+        with self.assertRaises(self.team.TeamError):
+            self.team.open_repo(dict(folder=str(self.tmp / "not-there" / "deep")))
+
+    def test_saved_proposal_round_trips_exactly(self):
+        author = self.build()
+        self.swap_in_bench(author)
+        name = self.team.save_proposal(self.repo, author, "Ceredwyn", "bench x in")
+        self.assertTrue((self.tmp / "shared" / "weeks" / self.week / "week.json").is_file())
+        doc = self.repo.load_proposal(self.week, name)
+        self.assertEqual(
+            (doc["author"], doc["note"], doc["week"]), ("Ceredwyn", "bench x in", self.week)
+        )
+        self.assertTrue(doc["complete"])
+        other = self.build()
+        report = self.team.import_proposal(other, doc, name)
+        self.assertEqual((report["placed"], report["total"]), (20, 20))
+        self.assertFalse(report["structure_changed"] or report["signups_changed"])
+        self.assertEqual(report["notes"], [])
+        self.assertEqual(self.seats(other), self.seats(author))
+        self.assertEqual(other.current["score"], author.current["score"])
+        self.assertEqual(other.team_parent, name)
+        other.undo()  # one undoable step back to the local schedule
+        self.assertEqual(self.seats(other), self.seats(self.build()))
+
+    def test_listing_is_newest_first_and_survives_bad_files(self):
+        editor = self.build()
+        early = self.team.utc_now()
+        a = self.team.save_proposal(self.repo, editor, "Ann", "", now=early)
+        later = early.replace(minute=(early.minute + 1) % 60) if early.minute < 59 else early
+        b = self.team.save_proposal(self.repo, editor, "Bob", "", parent=a, now=later)
+        folder = self.tmp / "shared" / "weeks" / self.week / "proposals"
+        (folder / "broken.json").write_text("{ nope")
+        (folder / "wrong.json").write_text(json.dumps(dict(kind="something-else")))
+        (folder / "huge.json").write_bytes(b" " * 2_100_000)
+        found, problems = self.repo.proposals(self.week)
+        self.assertEqual(sorted(p["name"] for p in found), sorted([a, b]))
+        self.assertEqual(len(problems), 3)
+        self.assertEqual(
+            found[0]["doc"]["author"], "Bob" if later > early else found[0]["doc"]["author"]
+        )
+
+    def test_two_saves_in_the_same_minute_both_survive(self):
+        editor = self.build()
+        now = self.team.utc_now()
+        names = {
+            self.team.save_proposal(self.repo, editor, "Ann", "same", now=now) for _ in range(3)
+        }
+        self.assertEqual(len(names), 3)
+        self.assertEqual(len(self.repo.proposals(self.week)[0]), 3)
+
+    def test_final_log_latest_wins_and_can_be_cleared(self):
+        editor = self.build()
+        a = self.team.save_proposal(self.repo, editor, "Ann", "one")
+        b = self.team.save_proposal(self.repo, editor, "Bob", "two")
+        self.assertIsNone(self.repo.current_final(self.week))
+        self.repo.set_final(self.week, a, "Ann")
+        self.assertEqual(self.repo.current_final(self.week)["proposal"], a)
+        self.repo.set_final(self.week, b, "Bob")
+        self.assertEqual(self.repo.current_final(self.week)["proposal"], b)
+        self.repo.set_final(self.week, None, "Ann")  # same second as the line above
+        self.assertIsNone(self.repo.current_final(self.week))
+        self.repo.set_final(self.week, a, "Ann")
+        self.assertEqual(self.repo.current_final(self.week)["proposal"], a)
+        self.assertEqual(len(self.repo.finals(self.week)[0]), 4)  # history is kept
+        with self.assertRaises(self.team.TeamError):
+            self.repo.set_final(self.week, "missing.json", "Ann")
+        with self.assertRaises(self.team.TeamError):
+            self.repo.set_final(self.week, a, "  ")
+
+    def test_player_no_longer_signed_up_is_left_open_with_a_note(self):
+        author = self.build()
+        name = self.team.save_proposal(self.repo, author, "Ann")
+        doc = self.repo.load_proposal(self.week, name)
+        for dropped, text in (("t3", "not in the loaded signups"),):
+            other = self.build(drop=(dropped,))
+            report = self.team.import_proposal(other, doc, name)
+            self.assertEqual(report["placed"], 19)
+            self.assertTrue(report["signups_changed"])
+            self.assertEqual(len(report["notes"]), 1)
+            self.assertIn(text, report["notes"][0])
+            self.assertFalse(any(pid == dropped for v in other.layout.values() for pid, _ in v))
+
+    def test_different_raids_become_the_new_starting_point(self):
+        author = self.build(sunday=True)
+        name = self.team.save_proposal(self.repo, author, "Ann")
+        doc = self.repo.load_proposal(self.week, name)
+        other = self.build(sunday=False)
+        self.assertEqual(len(other.active), 1)
+        report = self.team.import_proposal(other, doc, name)
+        self.assertTrue(report["structure_changed"])
+        self.assertEqual((report["placed"], report["total"]), (16, 20))
+        self.assertEqual(len(report["notes"]), 4)  # Sunday tanks and healers never signed up
+        self.assertTrue(all("no longer signed up" in n for n in report["notes"]))
+        self.assertEqual(len(other.active), 2)
+        self.assertEqual(other.team_parent, name)
+        sunday = [k for k in other.layout if k[0] == "n2"]
+        self.assertEqual(sum(len(other.layout[k]) for k in sunday), 6)
+        before = self.seats(other)
+        other.reset()  # back to the imported roster, not to the old schedule
+        self.assertEqual(self.seats(other), before)
+        other.undo()
+        self.assertEqual(self.seats(other), before)
+
+    def test_proposal_for_raids_the_signups_cannot_open_is_refused(self):
+        author = self.build()
+        doc = self.team.build_proposal(author, "Ann")
+        doc["roster"][0]["run"] = 5
+        other = self.build()
+        with self.assertRaisesRegex(self.team.TeamError, "cannot open"):
+            self.team.import_proposal(other, doc)
+        self.assertEqual(self.seats(other), self.seats(self.build()))
+
+    def test_week_needs_dated_events(self):
+        editor = self.build()
+        editor.original["event_sources"] = {}
+        with self.assertRaises(self.team.TeamError):
+            self.team.save_proposal(self.repo, editor, "Ann")
+        self.assertFalse((self.tmp / "shared" / "weeks").exists())
+
+    def test_roster_changes_name_who_moved(self):
+        a = self.build()
+        base = self.team.build_proposal(a, "Ann")
+        b = self.build()
+        party = next(k for k, v in b.layout.items() if ("t5", "dps") in v)
+        b.move("x", ("n1", None, None), party, swap_pid="t5")
+        moved = self.team.build_proposal(b, "Bob")
+        changes = self.team.roster_changes(moved, base)
+        self.assertEqual(sorted(who for who, _, _ in changes), ["Pt5", "Px"])
+        self.assertEqual(self.team.roster_changes(base, base), [])
+
+
+class TeamRosterPugs(TeamFixture, unittest.TestCase):
+    """PUGs exist only in one officer's list, so a shared roster has to bring them along."""
+
+    def with_pug(self, name, cls, spec, **build):
+        """The usual schedule with one PUG in place of player t9."""
+        base = self.build(**build)
+        result, pug = deepcopy(base.original), dict(name=name, role="dps", spec=spec)
+        pug.update({"class": cls}, availability=["n1_10"])
+        rows = [r for r in result["planning_rows"] if r["player"] != "t9"]
+        result["planning_rows"] = validate_recruits([pug], rows)
+        for group in result["rosters"][0]["groups"]:
+            for m in group["members"]:
+                if m["player_id"] == "t9":
+                    m["player_id"] = "gui-extra-1"
+        return RosterEditor(result, dict(base.request, recruits=[pug]))
+
+    def load(self, mine, doc):
+        result, request, doc = self.team.with_pugs(mine.original, mine.request, doc)
+        editor = RosterEditor(result, request)
+        report = self.team.import_proposal(editor, doc)
+        return editor, request, report
+
+    def names(self, editor):
+        return {e["name"] for e in self.team.roster_entries(editor)}
+
+    def test_pug_is_added_where_it_is_unknown(self):
+        doc = self.team.build_proposal(self.with_pug("Alice", "rogue", "combat"), "Ann")
+        mine = self.build()
+        before = deepcopy(mine.original)
+        editor, request, report = self.load(mine, doc)
+        self.assertEqual((report["placed"], report["notes"]), (20, []))
+        self.assertIn("Alice", self.names(editor))
+        self.assertEqual(
+            request["recruits"],
+            [
+                {
+                    "name": "Alice",
+                    "class": "rogue",
+                    "spec": "combat",
+                    "role": "dps",
+                    "availability": ["n1_10"],
+                }
+            ],
+        )
+        self.assertTrue(editor.result(headline="x")["metrics"]["raids"])
+        self.assertEqual(mine.original, before)
+        self.assertNotIn("recruits", mine.request)
+
+    def test_a_different_local_pug_is_never_seated_instead(self):
+        doc = self.team.build_proposal(self.with_pug("Alice", "rogue", "combat"), "Ann")
+        editor, request, report = self.load(self.with_pug("Zed", "warlock", "affliction"), doc)
+        self.assertEqual(report["notes"], [])
+        self.assertIn("Alice", self.names(editor))
+        self.assertNotIn("Zed", self.names(editor))
+        self.assertEqual([r["name"] for r in request["recruits"]], ["Zed", "Alice"])
+
+    def test_the_same_pug_is_reused(self):
+        doc = self.team.build_proposal(self.with_pug("Alice", "rogue", "combat"), "Ann")
+        mine = self.with_pug("alice", "rogue", "combat")
+        editor, request, _ = self.load(mine, doc)
+        self.assertEqual(len(editor.rows), len(mine.rows))
+        self.assertEqual(len(request["recruits"]), 1)
+
+    def test_same_name_as_someone_else_gets_a_number(self):
+        doc = self.team.build_proposal(self.with_pug("Alice", "rogue", "combat"), "Ann")
+        editor, request, _ = self.load(self.with_pug("Alice", "warlock", "affliction"), doc)
+        self.assertEqual([r["name"] for r in request["recruits"]], ["Alice", "Alice 2"])
+        self.assertIn("Alice 2", self.names(editor))
+
+    def test_rosters_without_pugs_pass_through_untouched(self):
+        mine = self.build()
+        doc = self.team.build_proposal(mine, "Ann")
+        result, request, same = self.team.with_pugs(mine.original, mine.request, doc)
+        self.assertIs(result, mine.original)
+        self.assertIs(request, mine.request)
+        self.assertIs(same, doc)
+
+    def test_pugs_do_not_count_as_signups(self):
+        plain = self.build(drop=("t9",)).rows
+        pug = self.with_pug("Alice", "rogue", "combat")
+        self.assertEqual(
+            self.team.signup_fingerprint(plain, pug.cfg),
+            self.team.signup_fingerprint(pug.rows, pug.cfg),
+        )
+        info = self.team.build_week_info(pug, "Ann")
+        self.assertFalse([r for r in info["signups"] if r.get("hypothetical")])
+
+    def test_old_week_files_with_pugs_load_without_them(self):
+        from raid_gui_worker import load_signup_rows
+
+        rows = self.with_pug("Alice", "rogue", "combat").rows
+        loaded = load_signup_rows(dict(config=config(), snapshot=snapshot(rows)))[0]
+        self.assertEqual(len(loaded), len(rows) - 1)
+
+    def test_comparison_tells_different_pugs_apart(self):
+        a = self.team.build_proposal(self.with_pug("Alice", "rogue", "combat"), "Ann")
+        z = self.team.build_proposal(self.with_pug("Zed", "warlock", "affliction"), "Zoe")
+        diff = self.team.diff_rosters(a, z, config())
+        self.assertEqual((diff["counts"]["new"], diff["counts"]["dropped"]), (1, 1))
+        self.assertEqual(len(self.team.roster_changes(a, z)), 2)
+
+    def test_roster_loads_although_new_signups_could_open_another_raid(self):
+        doc = self.team.build_proposal(self.build(sunday=False), "Ann")
+        both = self.build(sunday=True)
+        base = dict(both.original, rosters=[], signups_only=True)
+        editor = RosterEditor(base, both.request)
+        report = self.team.import_proposal(editor, doc)
+        self.assertEqual(report["notes"], [])
+        self.assertIn("could fill this raid too", " ".join(report["unopened"]))
+        installed = editor.result(headline="x")
+        self.assertEqual(installed["metrics"]["raids"], 1)
+        # It can be opened and edited again, too.
+        again = RosterEditor(installed, both.request)
+        self.swap_in_bench(again)
+        again.result()
+
+    def test_manual_edits_still_may_not_free_up_another_raid(self):
+        ed = self.build(sunday=False)
+        self.assertEqual(ed.accepted_unopened, set())
+        ed.accepted_unopened = set()
+        with mock.patch.object(ed, "viable_unopened", return_value={("n2", "10")}):
+            self.assertIn("unopened raid", " ".join(ed.structural_issues(ed.layout)))
+
+
+class TeamRosterDialogs(TeamFixture, unittest.TestCase):
+    """The Team rosters window and the editor buttons, driven like a user would."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import tkinter as tk
+
+            from raid_gui import RaidApp
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        self.addCleanup(self.close_root)
+        self.errors = []
+        self.root.report_callback_exception = lambda *error: self.errors.append(error)
+        store = ProfileStore(self.tmp / "profiles.json")
+        with mock.patch("raid_gui.ProfileStore", return_value=store):
+            self.app = RaidApp(self.root)
+        self.settings_path = self.tmp / "team_settings.json"
+        patch = mock.patch.object(self.team, "SETTINGS_PATH", self.settings_path)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.author = self.build()
+        self.app.result = self.author.original
+        self.app.last_successful_request = self.author.request
+        for name in ("showinfo", "showwarning", "showerror"):
+            patch = mock.patch(f"raid_team_ui.messagebox.{name}")
+            setattr(self, name, patch.start())
+            self.addCleanup(patch.stop)
+        patch = mock.patch("raid_editor_ui.messagebox.showinfo")
+        self.editor_info = patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch("raid_team_ui.messagebox.askyesno", return_value=True)
+        self.askyesno = patch.start()
+        self.addCleanup(patch.stop)
+        # Team files are read in a thread; here the answer arrives at once. The thread
+        # itself is covered by the tests that put real_background back.
+        import raid_team_ui
+
+        self.real_background = raid_team_ui.run_in_background
+        patch = mock.patch("raid_team_ui.run_in_background", self.immediately)
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch("raid_team_ui.review_changes", return_value=True)
+        self.review = patch.start()
+        self.addCleanup(patch.stop)
+
+    def immediately(self, window, work, done):
+        try:
+            result, error = work(), None
+        except (ValueError, OSError) as e:
+            result, error = None, str(e)
+        done(result, error)
+
+    def close_root(self):
+        for job in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.tk.call("after", "cancel", job)
+        self.root.destroy()
+
+    def settle(self):
+        self.root.update_idletasks()
+        self.root.update()
+
+    def configure(self):
+        (self.tmp / "shared").mkdir(exist_ok=True)
+        self.team.save_settings("Ceredwyn", str(self.tmp / "shared"))
+
+    def press(self, window_title, button_text, entry_text=None):
+        """Click a button in the modal dialog that is about to open."""
+        import tkinter as tk
+        from tkinter import ttk
+
+        def walk(w):
+            for child in w.winfo_children():
+                yield child
+                yield from walk(child)
+
+        def go():
+            for top in (w for w in walk(self.root) if isinstance(w, tk.Toplevel)):
+                if top.title() != window_title:
+                    continue
+                if entry_text is not None:
+                    entry = next(w for w in walk(top) if isinstance(w, ttk.Entry))
+                    entry.insert(0, entry_text)
+                button = next(
+                    w
+                    for w in walk(top)
+                    if isinstance(w, ttk.Button) and w.cget("text") == button_text
+                )
+                button.invoke()
+                return
+            self.root.after(50, go)
+
+        self.root.after(50, go)
+
+    def test_dialog_explains_missing_setup(self):
+        from raid_team_ui import TeamDialog
+
+        dialog = TeamDialog(self.app)
+        self.settle()
+        self.assertIn("Settings", dialog.status.get())
+        self.assertTrue(dialog.import_button.instate(["disabled"]))
+        self.assertTrue(dialog.final_button.instate(["disabled"]))
+        self.assertFalse(dialog.save_button.instate(["disabled"]))
+        self.configure()
+        self.app.result = dict(self.app.result, event_sources={})
+        dialog.refresh()
+        self.assertIn("dated Raid-Helper events", dialog.status.get())
+        self.assertTrue(dialog.save_button.instate(["disabled"]))
+        self.assertEqual(self.errors, [])
+
+    def test_save_list_final_and_clear_through_the_window(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        dialog = TeamDialog(self.app)
+        self.assertEqual(dialog.tree.get_children(), ())
+        self.press("Save proposal", "Save proposal", "first try")
+        dialog.save_current()
+        self.settle()
+        self.assertEqual(len(dialog.tree.get_children()), 1)
+        first = dialog.tree.get_children()[0]
+        self.assertEqual(dialog.tree.selection(), (first,))
+        self.assertIn("first try", dialog.tree.item(first, "values")[3])
+        self.assertIn("first try", dialog.detail.get("1.0", "end"))
+        self.press("Save proposal", "Save proposal", "second try")
+        dialog.save_current()
+        self.assertEqual(len(dialog.tree.get_children()), 2)
+        self.assertEqual(dialog.tree.get_children()[0], dialog.tree.selection()[0])
+        dialog.tree.selection_set(first)
+        dialog.mark_final()
+        self.settle()
+        self.assertEqual(self.team.load_settings()["name"], "Ceredwyn")
+        self.assertIn("FINAL", dialog.tree.item(first, "values")[3])
+        self.assertIn("FINAL roster", dialog.detail.get("1.0", "end"))
+        other = next(i for i in dialog.tree.get_children() if i != first)
+        dialog.tree.selection_set(other)
+        self.settle()
+        self.assertIn("final roster is a different proposal", dialog.detail.get("1.0", "end"))
+        self.assertIn("Same raids", dialog.detail.get("1.0", "end"))
+        self.assertFalse(dialog.clear_button.instate(["disabled"]))
+        dialog.clear_final()
+        self.assertNotIn("FINAL", dialog.tree.item(first, "values")[3])
+        self.assertTrue(dialog.clear_button.instate(["disabled"]))
+        import traceback
+
+        self.assertEqual([traceback.format_exception(*e)[-4:] for e in self.errors], [])
+        self.showerror.assert_not_called()
+
+    def test_settings_window_saves_and_validates(self):
+        from raid_team_ui import edit_settings
+
+        self.press("Team settings", "Save")  # nothing entered yet
+        self.root.after(200, lambda: None)
+        saved = []
+
+        def fill_and_save():
+            import tkinter as tk
+            from tkinter import ttk
+
+            top = next(
+                w
+                for w in self.root.winfo_children()
+                if isinstance(w, tk.Toplevel) and w.title() == "Team settings"
+            )
+            entries = [
+                w for f in top.winfo_children() for w in self._walk(f) if isinstance(w, ttk.Entry)
+            ]
+            entries[0].insert(0, "Sun")
+            entries[1].insert(0, str(self.tmp / "folder"))
+            next(
+                w for w in self._walk(top) if isinstance(w, ttk.Button) and w.cget("text") == "Save"
+            ).invoke()
+
+        self.root.after(400, fill_and_save)
+        saved.append(edit_settings(self.root))
+        self.assertTrue(self.showwarning.called)  # the empty first click was refused
+        self.assertEqual(saved[0]["name"], "Sun")
+        self.assertEqual(self.team.load_settings()["name"], "Sun")
+
+    def test_settings_window_github_code_fills_fields_and_saves(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        from raid_team_ui import edit_settings
+
+        code = self.team.make_team_code("guild/rosters", "tok123", "main")
+
+        def drive():
+            top = next(
+                w
+                for w in self.root.winfo_children()
+                if isinstance(w, tk.Toplevel) and w.title() == "Team settings"
+            )
+            radios = [w for w in self._walk(top) if isinstance(w, ttk.Radiobutton)]
+            next(r for r in radios if "GitHub" in r.cget("text")).invoke()
+            top.update()
+            entries = [w for w in self._walk(top) if isinstance(w, ttk.Entry)]
+            entries[0].insert(0, "Sun")
+            team_code = next(e for e in entries if e.winfo_ismapped() and e is not entries[0])
+            team_code.insert(0, code)
+            next(
+                w
+                for w in self._walk(top)
+                if isinstance(w, ttk.Button) and w.cget("text") == "Apply code"
+            ).invoke()
+            next(
+                w for w in self._walk(top) if isinstance(w, ttk.Button) and w.cget("text") == "Save"
+            ).invoke()
+
+        self.root.after(300, drive)
+        with mock.patch.object(self.team, "open_repo", side_effect=self.team.TeamError("offline")):
+            saved = edit_settings(self.root)
+        self.assertEqual(
+            (saved["backend"], saved["repo"], saved["token"], saved["branch"]),
+            ("github", "guild/rosters", "tok123", "main"),
+        )
+        self.assertTrue(self.showwarning.called)  # saved anyway, with a warning
+        self.assertEqual(self.team.load_settings()["repo"], "guild/rosters")
+        self.assertTrue(self.team.is_configured(self.team.load_settings()))
+
+    def _walk(self, w):
+        for child in w.winfo_children():
+            yield child
+            yield from self._walk(child)
+
+    def test_load_as_schedule_installs_a_full_result(self):
+        from raid_team_ui import TeamDialog
+        from raid_visual_editor_ui import VisualRosterEditorDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        self.swap_in_bench(self.author)
+        name = self.team.save_proposal(repo, self.author, "Ann", "swap x")
+        self.app.result = self.build().original  # the officer's own, different schedule
+        self.app.last_successful_request = self.author.request
+        dialog = TeamDialog(self.app)
+        self.review.return_value = False
+        dialog.import_selected()
+        self.assertTrue(dialog.window.winfo_exists())  # declined: nothing changes
+        self.assertNotIn("team_source", self.app.result)
+        self.assertIsNone(self.app.last_changes)
+        self.review.return_value = True
+        dialog.import_selected()
+        self.settle()
+        after_doc = self.review.call_args.args[3]  # what the officer was shown
+        self.assertEqual(after_doc["author"], "Ann")
+        self.assertEqual(self.review.call_args.args[-1], "Load as schedule")
+        self.assertIsNotNone(self.app.last_changes)
+        self.askyesno.assert_not_called()  # the changes window replaced the plain question
+        self.assertFalse(dialog.window.winfo_exists())
+        result = self.app.result
+        self.assertEqual(result["team_source"]["proposal"], name)
+        self.assertEqual(result["team_source"]["author"], "Ann")
+        self.assertIn("TEAM ROSTER — Ann", result["report"])
+        self.assertNotIn("MANUALLY EDITED", result["report"])
+        self.assertEqual(result["metrics"]["raids"], 2)
+        shown = RosterEditor(result, self.app.last_successful_request)
+        self.assertEqual(self.seats(shown), self.seats(self.author))
+        # Everything a finished build shows is filled in.
+        self.assertEqual(len(self.app.raid_tree.get_children()), len(result["rosters"]))
+        self.assertIn("Loaded Ann's team roster", self.app.status.get())
+        self.app.raid_tree.selection_set(self.app.raid_tree.get_children()[0])
+        self.app.show_raid()
+        self.assertIn("(team roster)", self.app.raid_title.get())
+        self.app.running = False
+        self.app.poll()
+        self.assertTrue(self.app.edit_button.instate(["!disabled"]))
+        self.assertTrue(self.app.discord_button.instate(["!disabled"]))
+        self.assertTrue(all(b.instate(["!disabled"]) for b in self.app.result_buttons))
+        # The editor starts from it, and a follow-up save chains to Ann's proposal.
+        editor_window = VisualRosterEditorDialog(self.app)
+        self.settle()
+        self.assertEqual(editor_window.editor.team_parent, name)
+        self.press("Save proposal", "Save proposal", "my tweak")
+        editor_window.save_proposal()
+        found, _ = repo.proposals(self.week)
+        mine = next(p["doc"] for p in found if p["doc"]["note"] == "my tweak")
+        self.assertEqual((mine["parent"], mine["author"]), (name, "Ceredwyn"))
+        self.assertEqual(self.errors, [])
+
+    def test_roster_with_open_seats_opens_in_the_editor_instead(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        doc = self.team.build_proposal(self.author, "Ann")
+        doc["roster"] = [e for e in doc["roster"] if e["player_id"] != "t0"]  # a tank missing
+        doc["complete"] = False
+        name = repo.add_proposal(doc)
+        before = self.app.result
+        dialog = TeamDialog(self.app)
+        with mock.patch.object(self.app, "open_editor") as opener:
+            dialog.import_selected()
+        opener.assert_called_once()
+        self.assertEqual(opener.call_args.kwargs["proposal"][1], name)
+        self.editor_info.assert_called()  # explained why it opened in the editor
+        self.assertIs(self.app.result, before)
+
+    def test_mismatched_proposal_is_refused_before_any_window_opens(self):
+        from raid_visual_editor_ui import VisualRosterEditorDialog
+
+        doc = self.team.build_proposal(self.author, "Ann")
+        doc["roster"][0]["run"] = 4
+        before = len(self.root.winfo_children())
+        with self.assertRaises(ValueError):
+            VisualRosterEditorDialog(self.app, proposal=(doc, "x.json"))
+        self.assertEqual(len(self.root.winfo_children()), before)
+
+    def signups_only(self):
+        full = self.build()
+        return dict(full.original, rosters=[], signups_only=True), full.request
+
+    def test_team_button_needs_no_schedule(self):
+        self.app.result = self.app.last_successful_request = None
+        self.app.poll()
+        self.assertFalse(self.app.team_button.instate(["disabled"]))
+        self.app.running = True
+        self.app.poll()
+        self.assertTrue(self.app.team_button.instate(["disabled"]))
+
+    def test_worker_loads_signups_without_solving(self):
+        import raid_gui_worker as worker
+
+        full = self.build()
+        request = dict(full.request, mode="events", events=["x"])
+        sources = full.original["event_sources"]
+        with (
+            mock.patch.object(
+                worker, "load_signup_rows", return_value=(full.rows, ["lines"], [], sources)
+            ),
+            mock.patch("raid_builder.solve", side_effect=AssertionError("must not solve")),
+        ):
+            loaded = worker.load_team_signups(request)
+        self.assertTrue(loaded["signups_only"])
+        self.assertEqual((loaded["rosters"], loaded["metrics"]["raids"]), ([], 0))
+        self.assertEqual(loaded["event_sources"], sources)
+        editor = RosterEditor(loaded, request)
+        self.assertEqual(editor.layout, {})
+        self.assertEqual(self.team.week_of(loaded), self.week)
+
+    def test_load_message_stores_signups_and_calls_back(self):
+        self.app.result = self.app.last_successful_request = None
+        result, request = self.signups_only()
+        called = []
+        self.app.team_loaded = lambda: called.append(True)
+        self.app.running = True
+        self.app.run_id = 7
+        self.app.pending_request = dict(request, operation="load_team_signups")
+        self.app.messages.put((7, dict(kind="team_signups", data=result)))
+        self.app.messages.put((7, dict(kind="exit", code=0)))
+        self.app.poll()
+        self.assertIs(self.app.team_base[0], result)
+        self.assertEqual(called, [True])
+        self.assertFalse(self.app.running)
+        self.assertIsNone(self.app.result)
+
+    def finish_signup_load(self, *messages):
+        self.app.running = True
+        self.app.run_id = 9
+        for m in messages:
+            self.app.messages.put((9, m))
+        with mock.patch("raid_gui.messagebox.showerror"), mock.patch("raid_log.write"):
+            self.app.poll()
+        self.settle()
+
+    def test_failed_or_cancelled_signup_load_never_uses_older_signups(self):
+        stale = (dict(self.author.original, rosters=[], signups_only=True), self.author.request)
+        bad = dict(kind="error", message="network down")
+        for cancelled, messages in (
+            (False, (bad, dict(kind="exit", code=1))),
+            (True, (dict(kind="exit", code=-15),)),
+            (False, (dict(kind="exit", code=0),)),  # ended without delivering anything
+        ):
+            self.app.team_base = stale
+            done, failed = mock.Mock(), mock.Mock()
+            with mock.patch.object(self.app, "launch_worker") as launch:
+                self.app.load_team_signups(
+                    snapshot=dict(signups=[], events={}), done=done, failed=failed
+                )
+            self.app.pending_request = launch.call_args.args[0]
+            self.app.team_fresh, self.app.cancelled = False, cancelled
+            self.finish_signup_load(*messages)
+            done.assert_not_called()
+            failed.assert_called_once_with()
+
+    def test_main_window_keeps_updating_after_an_unexpected_error(self):
+        with (
+            mock.patch("raid_gui.messagebox.showerror") as shown,
+            mock.patch("raid_log.write") as logged,
+        ):
+            for _ in range(3):
+                self.app.messages.put((self.app.run_id, dict(kind="result", data={})))
+                self.root.after_cancel(self.app.poll_job)
+                self.app.poll_job = None
+                self.app.poll()
+                self.assertIsNotNone(self.app.poll_job)
+        shown.assert_called_once()  # the same problem is reported once, not every 120 ms
+        logged.assert_called_once()
+        self.assertIn("KeyError", logged.call_args.args[1])
+
+    def test_title_says_whether_a_team_roster_was_edited(self):
+        from raid_team_ui import install_proposal
+
+        doc = self.team.build_proposal(self.author, "Ann")
+        self.assertTrue(install_proposal(self.app, doc, "a.json"))
+        self.assertTrue(self.app.raid_title.get().endswith("(team roster)"))
+        editor = RosterEditor(self.app.result, self.app.last_successful_request)
+        self.swap_in_bench(editor)
+        self.app.result = editor.result()
+        self.app.render()
+        self.assertTrue(self.app.raid_title.get().endswith("(team roster, edited)"))
+
+    def test_loading_a_roster_adds_its_pugs_to_setup(self):
+        from raid_team_ui import install_proposal
+
+        doc = self.team.build_proposal(
+            TeamRosterPugs.with_pug(self, "Alice", "rogue", "combat"), "Ann"
+        )
+        self.app.recruits.append(
+            dict(
+                name="Mine", role="tank", spec="feral", availability=["n1_10"], **{"class": "druid"}
+            )
+        )
+        self.assertTrue(install_proposal(self.app, doc, "a.json"))
+        self.assertEqual([r["name"] for r in self.app.recruits], ["Mine", "Alice"])
+        self.assertIn("Alice", {p["name"] for p in self.app.result["players"]})
+
+    def test_team_files_are_read_off_the_window_thread(self):
+        import threading
+        import time
+
+        import raid_team_ui
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        name = self.team.save_proposal(repo, self.author, "Ann")
+        gate, seen = threading.Event(), []
+        real = self.team.open_repo
+
+        def slow(settings):
+            seen.append(threading.current_thread() is threading.main_thread())
+            gate.wait(10)
+            return real(settings)
+
+        def wait_for(check):
+            end = time.monotonic() + 10
+            while not check() and time.monotonic() < end:
+                self.root.update()
+                time.sleep(0.01)
+            self.assertTrue(check())
+
+        with (
+            mock.patch.object(raid_team_ui, "run_in_background", self.real_background),
+            mock.patch.object(self.team, "open_repo", side_effect=slow),
+        ):
+            started = time.monotonic()
+            dialog = TeamDialog(self.app)
+            self.assertLess(time.monotonic() - started, 5)  # it did not wait for the files
+            wait_for(lambda: seen)
+            self.assertTrue(dialog.busy)
+            self.assertTrue(dialog.final_button.instate(["disabled"]))
+            dialog.refresh()  # asked again meanwhile: done once more afterwards
+            self.assertTrue(dialog.again)
+            gate.set()
+            wait_for(lambda: not dialog.busy and dialog.docs and not dialog.again)
+            self.assertEqual(seen, [False, False])
+            self.assertEqual(dialog.tree.get_children(), (name,))
+            self.assertFalse(dialog.final_button.instate(["disabled"]))
+            # Closing the window while files are read is harmless.
+            gate.clear()
+            dialog.refresh()
+            dialog.window.destroy()
+            gate.set()
+            for _ in range(20):
+                self.root.update()
+                time.sleep(0.01)
+        self.assertEqual(self.errors, [])
+
+    def test_unexpected_team_file_problem_is_logged_and_shown(self):
+        import time
+
+        got = []
+        with mock.patch("raid_log.write") as logged:
+            self.real_background(self.root, lambda: 1 / 0, lambda *a: got.append(a))
+            end = time.monotonic() + 10
+            while not got and time.monotonic() < end:
+                self.root.update()
+        self.assertIn("division by zero", got[0][1])
+        logged.assert_called_once()
+
+    def test_import_loads_the_saved_signups_without_setup_or_a_build(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        self.swap_in_bench(self.author)
+        name = self.team.save_proposal(repo, self.author, "Ann", "their roster")
+        self.app.result = self.app.last_successful_request = None  # a fresh start
+        dialog = TeamDialog(self.app)
+        # The folder alone is enough to browse: no events entered, nothing built.
+        self.assertEqual(dialog.week_var.get(), self.week)
+        self.assertEqual(dialog.tree.get_children(), (name,))
+        self.assertTrue(dialog.save_button.instate(["disabled"]))
+        self.assertFalse(dialog.import_button.instate(["disabled"]))
+        self.assertEqual(self.errors, [])
+        launched = []
+        with mock.patch.object(self.app, "launch_worker", side_effect=launched.append):
+            dialog.import_selected()
+        request = launched[0]
+        self.assertEqual(request["operation"], "load_team_signups")
+        self.assertEqual(request["events"], [])
+        self.assertEqual(len(request["snapshot"]["rows"]), len(self.author.rows))
+        self.assertEqual(
+            request["snapshot"]["event_sources"],
+            self.team.event_summary(self.author.original["event_sources"]),
+        )
+        self.assertIn("Loading the signups", dialog.status.get())
+        # The worker answers; the roster is installed on those signups, like a build.
+        self.app.running = True
+        self.app.run_id, self.app.pending_request = 3, request
+        result = dict(self.author.original, rosters=[], signups_only=True)
+        self.app.messages.put((3, dict(kind="team_signups", data=result)))
+        self.app.messages.put((3, dict(kind="exit", code=0)))
+        self.app.poll()
+        self.settle()
+        self.assertFalse(dialog.window.winfo_exists())
+        self.assertNotIn("snapshot", self.app.last_successful_request)
+        self.assertNotIn("operation", self.app.last_successful_request)
+        self.assertEqual(self.app.result["team_source"]["proposal"], name)
+        shown = RosterEditor(self.app.result, self.app.last_successful_request)
+        self.assertEqual(self.seats(shown), self.seats(self.author))
+        self.assertEqual(len(self.app.raid_tree.get_children()), len(self.app.result["rosters"]))
+        self.app.running = False
+        self.app.poll()
+        self.assertTrue(self.app.edit_button.instate(["!disabled"]))
+        self.askyesno.assert_not_called()  # there was no schedule to replace
+        self.assertEqual(self.errors, [])
+
+    def test_same_week_loaded_here_is_used_instead_of_the_snapshot(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        name = self.team.save_proposal(repo, self.author, "Ann")
+        dialog = TeamDialog(self.app)  # setUp loaded this week's schedule
+        with mock.patch.object(self.app, "launch_worker", side_effect=AssertionError("no load")):
+            dialog.import_selected()
+        self.assertEqual(self.app.result["team_source"]["proposal"], name)
+        self.review.assert_called_once()  # it showed what would change first
+        self.askyesno.assert_not_called()
+
+    def test_week_picker_lists_weeks_in_the_folder(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        self.team.save_proposal(repo, self.author, "Ann")
+        older = self.tmp / "shared" / "weeks" / "2026-12-15" / "proposals"
+        older.mkdir(parents=True)
+        (self.tmp / "shared" / "weeks" / "not-a-week").mkdir()
+        dialog = TeamDialog(self.app)
+        self.assertEqual(tuple(dialog.week_box.cget("values")), (self.week, "2026-12-15"))
+        dialog.week_var.set("2026-12-15")
+        dialog.refresh()
+        self.assertEqual(dialog.week, "2026-12-15")
+        self.assertIn("nothing saved yet", dialog.status.get())
+        self.assertEqual(dialog.tree.get_children(), ())
+
+    def test_archive_old_raids_button_sweeps_every_finished_week(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        for week in ("2026-01-06", "2026-01-13", "2999-01-01"):
+            (self.tmp / "shared" / "weeks" / week / "proposals").mkdir(parents=True)
+        self.app.team_context = lambda: None
+        dialog = TeamDialog(self.app)
+        self.assertEqual(str(dialog.archive_button.cget("text")), "Archive old raids")
+        self.assertEqual(
+            tuple(dialog.week_box.cget("values")), ("2999-01-01", "2026-01-13", "2026-01-06")
+        )
+        self.assertTrue(dialog.restore_button.instate(["disabled"]))
+        dialog.archive_old()
+        self.assertEqual(repo.archived_weeks(), {"2026-01-06", "2026-01-13"})
+        self.assertEqual(tuple(dialog.week_box.cget("values")), ("2999-01-01",))
+        self.assertIn("2026-01-06, 2026-01-13", self.editor_info.call_args[0][1])
+        dialog.show_archived.set(True)
+        dialog.refresh()
+        self.assertEqual(
+            tuple(dialog.week_box.cget("values")),
+            ("2999-01-01", "2026-01-13  (archived)", "2026-01-06  (archived)"),
+        )
+        dialog.week_var.set("2026-01-06  (archived)")
+        dialog.refresh()
+        self.assertEqual(dialog.week, "2026-01-06")
+        self.assertTrue(dialog.restore_button.instate(["!disabled"]))
+        dialog.restore_week()
+        self.assertEqual(repo.archived_weeks(), {"2026-01-13"})
+        dialog.archive_old()  # a restored week stays restored
+        self.assertEqual(repo.archived_weeks(), {"2026-01-13"})
+        self.assertIn("No finished weeks", self.editor_info.call_args[0][1])
+
+    def test_open_seats_are_shown_when_a_spot_is_left_unrostered(self):
+        from raid_team_diff_ui import open_compare
+
+        t = self.team
+        author = self.build()
+        full = t.build_proposal(author, "Ann")
+        short = deepcopy(full)
+        gone = next(r for r in short["roster"] if r["night"] == "n1" and r["role"] == "dps")
+        short["roster"].remove(gone)
+        d = t.diff_rosters(full, short, author.cfg)
+        self.assertEqual((d["counts"]["open"], d["counts"]["newly_open"]), (1, 1))
+        opens = [
+            c for _, parties in d["raids"] for _, cs in parties for c in cs if c["state"] == "open"
+        ]
+        self.assertEqual([(c["note"], c["new"]) for c in opens], [("newly open", True)])
+        self.assertEqual(d["counts"]["dropped"], 1)
+        # The same vacancy in both rosters is "still open", not new.
+        still = t.diff_rosters(short, short, author.cfg)
+        self.assertEqual((still["counts"]["open"], still["counts"]["newly_open"]), (1, 0))
+        # Filling it again removes it.
+        self.assertEqual(t.diff_rosters(short, full, author.cfg)["counts"]["open"], 0)
+        win = open_compare(self.root, author.cfg, {"full": full, "short": short}, "full", "short")
+        self.settle()
+        self.assertIn("? Open seat", win.text.get("1.0", "end"))
+        self.assertIn("1 open seat(s) (1 new)", win.open_label.cget("text"))
+        self.assertFalse(int(win.text.tag_cget("out", "overstrike") or 0))
+        win.before_var.set("short")
+        win.render()  # unchanged vacancy: hidden by Changes only, shown in the full view
+        self.assertNotIn("Open seat", win.text.get("1.0", "end"))
+        win.changes_only.set(False)
+        win.render()
+        self.assertIn("still open", win.text.get("1.0", "end"))
+        win.close()
+
+    def test_changes_window_draws_the_differences(self):
+        from raid_team_diff_ui import open_compare
+
+        a = self.build()
+        before = self.team.build_proposal(a, "Ann")
+        self.swap_in_bench(a)
+        after = self.team.build_proposal(a, "Bob")
+        sources = {"Ann's roster": before, "Bob's roster": after}
+        win = open_compare(self.root, a.cfg, sources, "Ann's roster", "Bob's roster")
+        self.settle()
+        text = win.text.get("1.0", "end")
+        self.assertIn("Barrow Deeps", text)
+        self.assertIn("+ ", text)
+        self.assertIn("\u2212 ", text)
+        self.assertIn("hidden", text)  # unchanged seats are hidden by default
+        self.assertEqual(len(win.tree.get_children()), 2)
+        self.assertIn("1 new", win.chip_labels["new"].cget("text"))
+        self.assertIn("1 dropped", win.chip_labels["dropped"].cget("text"))
+        self.assertIn("\u2192", win.score.get())
+        win.changes_only.set(False)
+        win.render()
+        self.assertNotIn("hidden", win.text.get("1.0", "end"))
+        self.assertGreater(len(win.text.get("1.0", "end")), len(text))
+        win.swap()
+        self.assertEqual(win.before_var.get(), "Bob's roster")
+        win.after_var.set("Bob's roster")
+        win.changes_only.set(True)
+        win.render()
+        self.assertIn("No raid or party has changed", win.text.get("1.0", "end"))
+        self.assertEqual(win.tree.get_children(), ())
+        win.close()
+
+    def test_review_window_returns_the_officers_choice(self):
+        a = self.build()
+        before = self.team.build_proposal(a, "Ann")
+        self.swap_in_bench(a)
+        after = self.team.build_proposal(a, "Bob")
+        import raid_team_diff_ui
+
+        for label, expected in (("Load as schedule", True), ("Cancel", False)):
+
+            def press(label=label):
+                import tkinter as tk
+                from tkinter import ttk
+
+                top = next(
+                    w
+                    for w in self.root.winfo_children()
+                    if isinstance(w, tk.Toplevel)
+                    and w.title() == "Changes from your current schedule"
+                )
+                button = next(
+                    w
+                    for w in self._walk(top)
+                    if isinstance(w, ttk.Button) and w.cget("text") == label
+                )
+                try:
+                    button.invoke()
+                except Exception:
+                    top.destroy()
+                    raise
+
+            self.root.after(300, press)
+            self.assertEqual(
+                raid_team_diff_ui.review_changes(
+                    self.root, a.cfg, before, after, "Current", "Bob's", "Load as schedule"
+                ),
+                expected,
+            )
+
+    def test_compare_rosters_picks_sensible_defaults(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        first = self.team.save_proposal(repo, self.author, "Ann", "first")
+        self.swap_in_bench(self.author)
+        second = self.team.save_proposal(repo, self.author, "Bob", "second")
+        repo.set_final(self.week, first, "Ceredwyn")
+        dialog = TeamDialog(self.app)
+        dialog.tree.selection_set(second)
+        with mock.patch("raid_team_ui.open_compare") as opened:
+            dialog.compare()
+        sources, before, after = opened.call_args.args[2:5]
+        self.assertTrue(before.startswith("FINAL"))  # compared against the final
+        self.assertIn("Bob", after)
+        self.assertIn("Your current schedule", sources)
+        self.assertEqual(len(sources), 3)
+        self.assertTrue(dialog.compare_button.instate(["!disabled"]))
+
+    def test_compare_needs_two_rosters(self):
+        from raid_team_ui import TeamDialog
+
+        self.configure()
+        self.app.team_context = lambda: None
+        dialog = TeamDialog(self.app)
+        self.assertTrue(dialog.compare_button.instate(["disabled"]))
+        dialog.compare()
+        self.editor_info.assert_called()  # same tkinter module as the team patch
+        self.assertTrue(dialog.last_button.instate(["disabled"]))
+
+    def test_current_week_is_never_swept(self):
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        (self.tmp / "shared" / "weeks" / "2999-01-01" / "proposals").mkdir(parents=True)
+        self.assertEqual(repo.archive_old("Ceredwyn"), [])
+        with self.assertRaisesRegex(self.team.TeamError, "not over until 2999-01-07"):
+            repo.set_archived("2999-01-01", True, "Ceredwyn")
+
+    def test_archive_rules_and_log(self):
+        from datetime import date, datetime, timezone
+
+        t = self.team
+        tuesday = "2026-12-15"  # lockout ends Monday 2026-12-21
+        self.assertEqual(t.week_end(tuesday), date(2026, 12, 21))
+        self.assertFalse(t.can_archive(tuesday, date(2026, 12, 21)))
+        self.assertTrue(t.can_archive(tuesday, date(2026, 12, 22)))
+        self.assertFalse(t.can_archive("2026-12-16", date(2030, 1, 1)))  # not a Tuesday
+        (self.tmp / "shared").mkdir()
+        repo = t.TeamRepo(t.FolderStore(self.tmp / "shared"))
+        today = date(2026, 12, 23)
+        with self.assertRaises(t.TeamError):
+            repo.set_archived(tuesday, True, "  ", today=today)
+        at = lambda sec: datetime(2026, 12, 23, 12, 0, sec, tzinfo=timezone.utc)  # noqa: E731
+        repo.set_archived(tuesday, True, "Ann", now=at(1), today=today)
+        repo.set_archived(tuesday, False, "Bob", now=at(2))
+        repo.set_archived(tuesday, True, "Cy", now=at(3), today=today)
+        repo.set_archived("2026-12-08", True, "Cy", now=at(4), today=today)
+        repo.set_archived("2026-12-08", False, "Cy", now=at(5))
+        self.assertEqual(repo.archived_weeks(), {tuesday})  # newest record wins per week
+        folder = self.tmp / "shared" / "archive"
+        (folder / "garbage.json").write_text("{}")
+        (folder / "2026-12-16_2026-12-23T120009.000000Z_archive_x.json").write_text("{}")
+        self.assertEqual(repo.archived_weeks(), {tuesday})  # junk and non-Tuesday names ignored
+        # Never overwritten: same instant and author gets a numbered copy.
+        first = repo.set_archived(tuesday, True, "Ann", now=at(6), today=today)
+        second = repo.set_archived(tuesday, True, "Ann", now=at(6), today=today)
+        self.assertNotEqual(first, second)
+        self.assertEqual(repo.archived_weeks(), {tuesday})
+
+    def test_week_file_must_be_usable(self):
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        self.team.save_proposal(repo, self.author, "Ann")
+        info = repo.week_info(self.week)
+        self.assertEqual(len(info["signups"]), len(self.author.rows))
+        path = self.tmp / "shared" / "weeks" / self.week / "week.json"
+        path.write_text(json.dumps(dict(info, signups="nope")))
+        with self.assertRaises(self.team.TeamError):
+            repo.week_info(self.week)
+        path.unlink()
+        with self.assertRaises(self.team.TeamError):
+            repo.week_info(self.week)
+
+    def test_worker_builds_signups_from_a_snapshot_without_fetching(self):
+        import raid_gui_worker as worker
+
+        full = self.build()
+        request = dict(
+            full.request,
+            events=[],
+            snapshot=dict(rows=full.rows, event_sources=full.original["event_sources"]),
+        )
+        with (
+            mock.patch("raid_helper.load_event", side_effect=AssertionError("no fetch")),
+            mock.patch("raid_builder.solve", side_effect=AssertionError("must not solve")),
+        ):
+            loaded = worker.load_team_signups(request)
+        self.assertEqual(self.team.week_of(loaded), self.week)
+        self.assertEqual(RosterEditor(loaded, request).layout, {})
+
+    def team_proposal(self, repo, name):
+        return repo.load_proposal(self.week, name), name
+
+    def test_refresh_button_follows_setup_and_run_state(self):
+        self.app.event_text.delete("1.0", "end")
+        self.app.running = False
+        self.app.poll()
+        self.assertTrue(self.app.refresh_signups_button.instate(["disabled"]))
+        self.app.event_text.insert("1.0", "123456")
+        self.app.poll()
+        self.assertFalse(self.app.refresh_signups_button.instate(["disabled"]))
+        self.app.running = True
+        self.app.poll()
+        self.assertTrue(self.app.refresh_signups_button.instate(["disabled"]))
+        self.app.running = False
+
+    def refresh_with(self, fresh_editor):
+        """Run the second half of Refresh signups against already-loaded signups."""
+        from raid_team_ui import finish_refresh
+
+        fresh = dict(fresh_editor.original, rosters=[], signups_only=True)
+        self.app.team_base = (fresh, fresh_editor.request)
+        finish_refresh(self.app)
+
+    def test_refresh_without_a_schedule_just_loads_signups(self):
+        self.app.result = self.app.last_successful_request = None
+        self.refresh_with(self.build())
+        self.assertIsNone(self.app.result)
+        self.assertIn("No schedule is loaded", self.app.status.get())
+
+    def test_refresh_with_unchanged_signups_leaves_the_schedule_alone(self):
+        before = self.app.result
+        self.refresh_with(self.build())
+        self.assertIs(self.app.result, before)
+        self.assertIn("unchanged", self.app.status.get())
+        self.askyesno.assert_not_called()
+
+    def test_refresh_with_a_bench_change_keeps_the_roster(self):
+        before = self.app.result
+        self.refresh_with(self.build_without("x"))
+        self.assertIsNot(self.app.result, before)
+        self.assertIn("Signups refreshed. 20 of 20 seats kept.", self.app.status.get())
+        self.assertIn("SIGNUPS REFRESHED", self.app.result["report"])
+        self.assertTrue(self.app.result["refreshed_at"])
+        shown = RosterEditor(self.app.result, self.app.last_successful_request)
+        self.assertEqual(self.seats(shown), self.seats(self.author))
+        self.askyesno.assert_not_called()
+        self.app.raid_tree.selection_set(self.app.raid_tree.get_children()[0])
+        self.app.show_raid()
+        self.assertIn("(signups refreshed)", self.app.raid_title.get())
+
+    def build_without(self, pid):
+        editor = self.build()
+        rows = [r for r in editor.rows if r["player"] != pid]
+        fresh = dict(editor.original, planning_rows=rows, rosters=[], signups_only=True)
+        return RosterEditor(fresh, editor.request)
+
+    def test_refresh_when_a_seated_player_withdrew_asks_then_opens_the_editor(self):
+        before = self.app.result
+        fresh = self.build_without("t3")  # a seated healer left the signups
+        with mock.patch.object(self.app, "open_editor") as opener:
+            self.refresh_with(fresh)
+            self.askyesno.assert_called_once()
+            self.assertIn("Pt3", self.askyesno.call_args.args[1])
+            opener.assert_called_once()
+        self.assertIs(self.app.result, before)  # nothing installed while seats are open
+
+    def test_refresh_declined_changes_nothing(self):
+        before = self.app.result
+        self.askyesno.return_value = False
+        with mock.patch.object(self.app, "open_editor") as opener:
+            self.refresh_with(self.build_without("t3"))
+            opener.assert_not_called()
+        self.assertIs(self.app.result, before)
+
+    def test_refresh_for_a_different_week_is_refused(self):
+        before = self.app.result
+        fresh = self.build_without("x")
+        fresh.original["event_sources"] = {
+            "n1_10": dict(event_id="9", date="2027-01-05"),
+        }
+        self.refresh_with(fresh)
+        self.assertIs(self.app.result, before)
+        self.editor_info.assert_called()
+
+    def test_refresh_keeps_the_team_roster_label_and_parent(self):
+        from raid_team_ui import install_proposal
+
+        self.configure()
+        repo = self.team.open_repo(self.team.load_settings())
+        name = self.team.save_proposal(repo, self.author, "Ann", "base")
+        install_proposal(self.app, repo.load_proposal(self.week, name), name)
+        self.refresh_with(self.build_without("x"))
+        self.assertEqual(self.app.result["team_source"]["proposal"], name)
+        self.assertTrue(self.app.result["refreshed_at"])
+
+
+def fake_draft(title, night, channel, event="111111111111111111"):
+    return {
+        "night": night,
+        "title": title,
+        "raid_count": 1,
+        "group_count": 2,
+        "player_count": 10,
+        "source_event": {"event_id": event, "channel_id": channel},
+        "groups": [],
+        "warnings": [],
+    }
+
+
+class GuildRosterImport(unittest.TestCase):
+    """Reading a guild's characters from WCL, level 60 only, for the profile import review."""
+
+    CLASS_NAMES = {2: "druid", 4: "mage", 11: "warrior"}
+
+    @staticmethod
+    def character(ident, name, class_id=4, level=60):
+        row = dict(id=ident, name=name, classID=class_id)
+        if level is not None:
+            row["level"] = level
+        return row
+
+    def client(self, pages, guild=None, level_field=True, errors=None):
+        import json as jsonlib
+
+        from raid_wcl import WCLClient
+
+        calls = self.calls = []
+        guild = {"id": 777, "name": "Forever Guild"} if guild is None else guild
+
+        def request(url, payload, headers):
+            if "oauth/token" in url:
+                return {"access_token": "t"}
+            body = jsonlib.loads(payload)
+            calls.append(body)
+            query = body["query"]
+            if errors and errors(body):
+                return {"errors": [{"message": errors(body)}]}
+            if "GuildLookup" in query:
+                return {"data": {"guildData": {"guild": guild}}}
+            if "level" in query and not level_field:
+                return {"errors": [{"message": 'Cannot query field "level" on type "Character".'}]}
+            page = body["variables"]["page"]
+            rows = pages[page - 1]
+            return {
+                "data": {
+                    "characterData": {
+                        "characters": {"data": rows, "has_more_pages": page < len(pages)}
+                    }
+                }
+            }
+
+        return WCLClient("id", "secret", request, cache=None)
+
+    def test_guild_reference_accepts_ids_and_wcl_guild_pages(self):
+        from raid_wcl import guild_reference
+
+        self.assertEqual(guild_reference(" 12345 "), {"id": 12345})
+        for url in (
+            "https://forever.warcraftlogs.com/guild/id/12345",
+            "https://www.warcraftlogs.com/guild/characters/12345",
+            "https://forever.warcraftlogs.com/guild/reports/12345/",
+        ):
+            self.assertEqual(guild_reference(url), {"id": 12345}, url)
+        self.assertEqual(
+            guild_reference("https://forever.warcraftlogs.com/guild/us/some-realm/The%20Guild"),
+            {"serverRegion": "US", "serverSlug": "some-realm", "name": "The Guild"},
+        )
+        for bad in (
+            "",
+            "0",
+            "guild",
+            "http://forever.warcraftlogs.com/guild/id/1",
+            "https://evil.example/guild/id/1",
+            "https://forever.warcraftlogs.com/reports/AbCdEfGh12345678",
+            "https://forever.warcraftlogs.com/guild/id/abc",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                guild_reference(bad)
+
+    def test_keeps_only_level_60_across_pages_and_dedupes(self):
+        client = self.client(
+            [
+                [
+                    self.character(1, "Ann", 4, 60),
+                    self.character(2, "Low", 4, 42),
+                    self.character(3, "Bob", 11, 60),
+                ],
+                [self.character(1, "Ann", 4, 60), self.character(4, "Cy", 2, 60)],
+            ]
+        )
+        client.authenticate()
+        result = client.guild_roster("https://forever.warcraftlogs.com/guild/id/777")
+        self.assertEqual([c["name"] for c in result["characters"]], ["Ann", "Bob", "Cy"])
+        self.assertEqual({c["class"] for c in result["characters"]}, {"mage", "warrior", "druid"})
+        self.assertEqual(
+            (result["title"], result["code"], result["kind"]),
+            ("Forever Guild", "guild-777", "guild"),
+        )
+        self.assertTrue(result["level_filtered"])
+        self.assertEqual(result["skipped"]["level"], 1)
+        self.assertFalse(result["truncated"])
+        self.assertIn("level 60", result["zone"])
+        from raid_wcl_ui import report_summary
+
+        self.assertIn("1 below level 60 left out", report_summary(result))
+
+    def test_unknown_class_and_missing_level_are_handled(self):
+        client = self.client(
+            [
+                [
+                    self.character(1, "NoLevel", 4, None),
+                    self.character(2, "DeathKnight", 99, 60),
+                    self.character(3, "Ok", 2, 60),
+                ]
+            ]
+        )
+        client.authenticate()
+        result = client.guild_roster("777")
+        self.assertEqual([c["name"] for c in result["characters"]], ["NoLevel", "Ok"])
+        self.assertEqual(result["skipped"]["class_"], 1)
+        self.assertEqual(result["skipped"]["unknown_level"], 1)
+        from raid_wcl_ui import report_summary
+
+        self.assertIn("1 with no level shown included", report_summary(result))
+
+    def test_falls_back_when_wcl_has_no_level_field(self):
+        client = self.client(
+            [[self.character(1, "Ann", 4, None), self.character(2, "Low", 4, 12)]],
+            level_field=False,
+        )
+        client.authenticate()
+        result = client.guild_roster("777")
+        self.assertEqual(sorted(c["name"] for c in result["characters"]), ["Ann", "Low"])
+        self.assertFalse(result["level_filtered"])
+        self.assertIn("no level", result["zone"])
+        self.assertTrue(
+            any("level" not in c["query"] for c in self.calls if "GuildRoster" in c["query"])
+        )
+        from raid_wcl_ui import report_summary
+
+        self.assertIn("no level data", report_summary(result))
+
+    def test_name_lookup_sends_server_and_region(self):
+        client = self.client([[self.character(1, "Ann")]])
+        client.authenticate()
+        client.guild_roster("https://forever.warcraftlogs.com/guild/eu/some-realm/The+Guild")
+        lookup = next(c for c in self.calls if "GuildLookup" in c["query"])
+        self.assertEqual(
+            lookup["variables"],
+            {"serverRegion": "EU", "serverSlug": "some-realm", "name": "The Guild"},
+        )
+
+    def test_errors_are_reported_plainly(self):
+        from raid_wcl import WCLError, WCLQuotaError
+
+        client = self.client([[self.character(1, "Ann")]], guild={"id": None, "name": None})
+        client.authenticate()
+        with self.assertRaisesRegex(WCLError, "Guild not found"):
+            client.guild_roster("777")
+        client = self.client([[]], errors=lambda b: "boom" if "GuildRoster" in b["query"] else "")
+        client.authenticate()
+        with self.assertRaisesRegex(WCLError, "WCL guild lookup failed: boom"):
+            client.guild_roster("777")
+        client = self.client(
+            [[]],
+            errors=lambda b: (
+                "You have exceeded your points limit" if "GuildRoster" in b["query"] else ""
+            ),
+        )
+        client.authenticate()
+        with self.assertRaises(WCLQuotaError):
+            client.guild_roster("777")
+        client = self.client([[self.character(1, "Low", 4, 20)]])
+        client.authenticate()
+        with self.assertRaisesRegex(WCLError, "No level 60 characters"):
+            client.guild_roster("777")
+
+    def test_long_roster_is_cut_at_the_page_limit_and_can_be_cancelled(self):
+        from raid_wcl import MAX_ROSTER_PAGES, WCLError
+
+        pages = [[self.character(100 + i, f"P{i}")] for i in range(MAX_ROSTER_PAGES + 3)]
+        client = self.client(pages)
+        client.authenticate()
+        result = client.guild_roster("777")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["characters"]), MAX_ROSTER_PAGES)
+        from raid_wcl_ui import report_summary
+
+        self.assertIn("first 1,000", report_summary(result))
+        client = self.client(pages)
+        client.authenticate()
+        with self.assertRaisesRegex(WCLError, "cancelled"):
+            client.guild_roster("777", cancelled=lambda: True)
+
+    def test_guild_import_is_source_only(self):
+        import importlib
+
+        import raid_wcl_ui
+
+        self.assertTrue(raid_wcl_ui.SHOW_GUILD_IMPORT)
+        with mock.patch("raid_paths.FROZEN", True):
+            importlib.reload(raid_wcl_ui)
+            self.assertFalse(raid_wcl_ui.SHOW_GUILD_IMPORT)
+        importlib.reload(raid_wcl_ui)
+        self.assertTrue(raid_wcl_ui.SHOW_GUILD_IMPORT)
+
+    def dialog_stub(self):
+        from raid_wcl_ui import WCLDialog
+
+        d = WCLDialog.__new__(WCLDialog)
+        d.running = False
+        d.buttons = []
+        d.close_btn = mock.Mock()
+        d.progress = mock.Mock()
+        d.body = mock.Mock()
+        d.status = mock.Mock()
+        d.window = mock.Mock()
+        d.store = mock.Mock()
+        d.client_id = mock.Mock()
+        d.secret = mock.Mock()
+        d.targets = []
+        d.profile_import_enabled = True
+        return d
+
+    def test_guild_import_opens_the_same_review_without_saving(self):
+        d = self.dialog_stub()
+        report = dict(kind="guild", characters=[dict(id=1, name="Ann", **{"class": "mage"})])
+        report.update(
+            skipped=dict(level=2, class_=0, unknown_level=0), level_filtered=True, truncated=False
+        )
+        with (
+            mock.patch(
+                "raid_wcl_ui.simpledialog.askstring",
+                return_value="https://forever.warcraftlogs.com/guild/id/777",
+            ),
+            mock.patch("raid_wcl_ui.WCLClient") as client,
+            mock.patch("raid_wcl_ui.threading.Thread") as thread,
+            mock.patch("raid_wcl_ui.ReportImportDialog") as review,
+        ):
+            client.return_value.guild_roster.return_value = report
+            thread.side_effect = lambda **kw: mock.Mock(start=kw["target"])
+            d.import_guild()
+            d.poll_report()
+            review.assert_called_once_with(d, report)
+            self.assertEqual(
+                client.return_value.guild_roster.call_args.args[0],
+                "https://forever.warcraftlogs.com/guild/id/777",
+            )
+        self.assertFalse(d.running)
+        d.store.link_wcl_batch.assert_not_called()
+
+    def test_guild_import_rejects_bad_input_and_needs_signups_or_profile_mode(self):
+        d = self.dialog_stub()
+        with (
+            mock.patch("raid_wcl_ui.simpledialog.askstring", return_value="not a guild"),
+            mock.patch("raid_wcl_ui.messagebox.showerror") as error,
+            mock.patch("raid_wcl_ui.WCLClient") as client,
+        ):
+            d.import_guild()
+            error.assert_called_once()
+            client.assert_not_called()
+        d.profile_import_enabled = False
+        with (
+            mock.patch("raid_wcl_ui.messagebox.showinfo") as info,
+            mock.patch("raid_wcl_ui.simpledialog.askstring") as ask,
+        ):
+            d.import_guild()
+            info.assert_called_once()
+            ask.assert_not_called()
+
+
+class PublishAllRaids(unittest.TestCase):
+    """The Raid-Helper publishing menu: All raids is the default and uses each raid's channel."""
+
+    def setUp(self):
+        import tkinter as tk
+
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        self.addCleanup(self.root.destroy)
+        self.fakes = [
+            fake_draft("Barrow Deeps", "Tuesday", "100000000000000001"),
+            fake_draft("Hyjal Summit", "Tuesday", "100000000000000002"),
+            fake_draft("Barrow Deeps", "Sunday", "100000000000000003"),
+        ]
+        patch = mock.patch("raid_helper_draft_ui.drafts", return_value=self.fakes)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.window_patches = [
+            mock.patch("raid_helper_draft_ui.messagebox.showinfo"),
+            mock.patch("raid_helper_draft_ui.messagebox.showwarning"),
+            mock.patch("raid_helper_draft_ui.messagebox.showerror"),
+        ]
+        self.info, self.warning, self.error = (p.start() for p in self.window_patches)
+        for p in self.window_patches:
+            self.addCleanup(p.stop)
+
+    def dialog(self):
+        from raid_helper_draft_ui import RaidHelperDraftDialog
+
+        dialog = RaidHelperDraftDialog(self.root, {})
+        self.addCleanup(lambda: dialog.window.winfo_exists() and dialog.window.destroy())
+        self.root.update()
+        return dialog
+
+    def test_all_raids_is_the_default_first_choice(self):
+        dialog = self.dialog()
+        values = list(dialog.combo.cget("values"))
+        self.assertEqual(len(values), 4)
+        self.assertTrue(values[0].startswith("All raids"))
+        self.assertEqual(dialog.combo.current(), 0)
+        self.assertEqual(dialog.selected(), self.fakes)
+        self.assertEqual(str(dialog.channel_entry.cget("state")), "disabled")
+        self.assertIn("own signup channel", dialog.channel.get())
+        preview = dialog.preview.get("1.0", "end")
+        for fake in self.fakes:
+            self.assertIn(f"Destination channel: {fake['source_event']['channel_id']}", preview)
+        dialog.combo.current(2)
+        dialog.select()
+        self.assertEqual(dialog.selected(), [self.fakes[1]])
+        self.assertEqual(dialog.channel.get(), "100000000000000002")
+        self.assertEqual(str(dialog.channel_entry.cget("state")), "normal")
+        dialog.combo.current(0)
+        dialog.select()
+        self.assertEqual(str(dialog.channel_entry.cget("state")), "disabled")
+
+    def test_all_raids_sends_each_roster_to_its_own_channel(self):
+        dialog = self.dialog()
+        dialog.publisher = mock.Mock()
+        dialog.key.set("x" * 40)
+        with (
+            mock.patch("raid_helper_draft_ui.credential", return_value="KEY"),
+            mock.patch("raid_helper_draft_ui.messagebox.askyesno", return_value=True) as ask,
+            mock.patch.object(dialog, "launch", side_effect=lambda action, work: work()) as launch,
+        ):
+            dialog._publish_native()
+        sent = [
+            (c.args[0]["night"], c.args[1], c.args[2])
+            for c in dialog.publisher.publish.call_args_list
+        ]
+        self.assertEqual(
+            sent,
+            [
+                ("Tuesday", "100000000000000001", "KEY"),
+                ("Tuesday", "100000000000000002", "KEY"),
+                ("Sunday", "100000000000000003", "KEY"),
+            ],
+        )
+        launch.assert_called_once()
+        asked = ask.call_args.args[1]
+        for fake in self.fakes:
+            self.assertIn(fake["source_event"]["channel_id"], asked)
+
+    def test_single_raid_still_uses_the_channel_box(self):
+        dialog = self.dialog()
+        dialog.publisher = mock.Mock()
+        dialog.combo.current(1)
+        dialog.select()
+        dialog.channel.set("999999999999999999")
+        with (
+            mock.patch("raid_helper_draft_ui.credential", return_value="KEY"),
+            mock.patch("raid_helper_draft_ui.messagebox.askyesno", return_value=True),
+            mock.patch.object(dialog, "launch", side_effect=lambda action, work: work()),
+        ):
+            dialog._publish_native()
+        dialog.publisher.publish.assert_called_once_with(self.fakes[0], "999999999999999999", "KEY")
+
+    def test_a_raid_without_a_channel_blocks_the_whole_send(self):
+        self.fakes[1]["source_event"]["channel_id"] = ""
+        dialog = self.dialog()
+        dialog.publisher = mock.Mock()
+        with (
+            mock.patch("raid_helper_draft_ui.credential", return_value="KEY"),
+            mock.patch("raid_helper_draft_ui.messagebox.askyesno", return_value=True),
+        ):
+            dialog._publish_native()
+        self.error.assert_called()
+        self.assertIn("Hyjal Summit", self.error.call_args.args[1])
+        dialog.publisher.publish.assert_not_called()
+
+    def test_one_failed_raid_does_not_stop_the_others(self):
+        from raid_helper_draft_ui import publish_drafts
+        from raid_helper_publish import PublishError
+
+        publisher = mock.Mock()
+        publisher.publish.side_effect = [None, PublishError("channel is private"), None]
+        outcomes = publish_drafts(publisher, self.fakes, None, "KEY")
+        self.assertEqual([e for _, e in outcomes], [None, "channel is private", None])
+        self.assertEqual(publisher.publish.call_count, 3)
+
+    def test_one_raid_tools_ask_for_a_single_raid_under_all_raids(self):
+        dialog = self.dialog()
+        dialog.check()
+        dialog.open_comp()
+        self.assertEqual(self.info.call_count, 2)
+        self.assertEqual(dialog.publisher.__class__.__name__, "Publisher")
+
+
+class ErrorLog(unittest.TestCase):
+    def test_log_appends_rolls_over_and_never_raises(self):
+        import raid_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data" / "error_log.txt"
+            with mock.patch.object(raid_log, "LOG_PATH", path):
+                try:
+                    raise RuntimeError("first")
+                except RuntimeError:
+                    raid_log.write("Here")
+                raid_log.write("There", "second")
+                text = path.read_text()
+                self.assertIn("RuntimeError: first", text)
+                self.assertIn("There\nsecond", text)
+                with mock.patch.object(raid_log, "MAX_LOG_BYTES", 10):
+                    raid_log.write("New file", "third")
+                self.assertNotIn("second", path.read_text())
+                self.assertIn("second", path.with_name("error_log_old.txt").read_text())
+            with mock.patch.object(raid_log, "LOG_PATH", Path(tmp)):  # a folder: cannot write
+                raid_log.write("Nowhere", "x")
+
+
+class PackagedBuildSupport(unittest.TestCase):
+    """Behaviour a PyInstaller .exe depends on, exercised without building one."""
+
+    def test_bundled_config_is_used_unless_a_copy_sits_next_to_the_exe(self):
+        import raid_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir, bundle = Path(tmp) / "exe", Path(tmp) / "bundle"
+            (bundle / "config").mkdir(parents=True)
+            (bundle / "config" / "config.json").write_text("{}")
+            exe_dir.mkdir()
+            with (
+                mock.patch.object(raid_paths, "FROZEN", True),
+                mock.patch.object(raid_paths, "ROOT", exe_dir),
+                mock.patch.object(raid_paths, "CONFIG_DIR", bundle / "config"),
+            ):
+                self.assertEqual(
+                    raid_paths.config_file("config.json"), bundle / "config" / "config.json"
+                )
+                self.assertEqual(
+                    raid_paths.config_file("config.json", exe_dir),
+                    bundle / "config" / "config.json",
+                )
+                (exe_dir / "config").mkdir()
+                (exe_dir / "config" / "config.json").write_text("{}")
+                self.assertEqual(
+                    raid_paths.config_file("config.json"), exe_dir / "config" / "config.json"
+                )
+            # Not packaged: unchanged behaviour (a missing file still names the config folder).
+            self.assertEqual(
+                raid_paths.config_file("nope.json", exe_dir), exe_dir / "config" / "nope.json"
+            )
+
+    def test_worker_is_relaunched_through_the_exe_when_packaged(self):
+        import raid_gui
+
+        self.assertEqual(
+            raid_gui.worker_command("C:/x/Raid_Builder.exe", "r.json", frozen=True),
+            ["C:/x/Raid_Builder.exe", "--worker", "r.json"],
+        )
+        normal = raid_gui.worker_command("python", "r.json", frozen=False)
+        self.assertEqual((normal[0], normal[1]), ("python", "-u"))
+        self.assertTrue(normal[2].endswith("raid_gui_worker.py"))
+        with (
+            mock.patch.object(sys, "argv", ["Raid_Builder.exe", "--worker", "r.json"]),
+            mock.patch("raid_gui_worker.main", return_value=0) as worker,
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            raid_gui.main()
+        self.assertEqual(stopped.exception.code, 0)
+        worker.assert_called_once()
+
+    def test_windowed_worker_gets_a_stdout(self):
+        import io
+        import os
+
+        import raid_gui_worker as worker
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        real = io.FileIO
+        opened = real(write, "w", closefd=True)
+        self.addCleanup(opened.close)
+        with (
+            mock.patch.object(sys, "stdout", None),
+            mock.patch.object(sys, "stderr", None),
+            mock.patch.object(worker.io, "FileIO", return_value=opened),
+        ):
+            worker.ensure_stdio()
+            self.assertIsNotNone(sys.stdout)
+            self.assertIs(sys.stderr, sys.stdout)
+            worker.emit("status", message="hello")
+            sys.stdout.close()
+        self.assertIn(b'"hello"', os.read(read, 200))
+        with (
+            mock.patch.object(sys, "stdout", None),
+            mock.patch.object(sys, "stderr", None),
+            mock.patch.object(worker.io, "FileIO", side_effect=OSError),
+        ):
+            worker.ensure_stdio()  # no usable handle: output is discarded, not a crash
+            worker.emit("status", message="dropped")
+            self.assertIsNotNone(sys.stdout)
+            sys.stdout.close()
+
+    def test_selftest_checks_the_bundled_pieces(self):
+        import raid_gui_worker as worker
+
+        report = worker.selftest()
+        self.assertTrue(report["solved"])
+        self.assertEqual(report["raids"], ["10", "20"])
+
+    def test_packaged_build_can_remember_wcl_credentials_from_its_bundle(self):
+        import raid_wcl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bundle_dev = Path(tmp) / "exe", Path(tmp) / "bundle-dev"
+            root.mkdir()
+            bundle_dev.mkdir()
+            with (
+                mock.patch.object(raid_wcl, "APP_ROOT", root),
+                mock.patch.object(raid_wcl, "DEV_DIR", bundle_dev),
+            ):
+                self.assertFalse(raid_wcl.local_credentials_enabled(root))
+                (bundle_dev / raid_wcl.CREDENTIALS_TEST_MARKER).write_text("")
+                self.assertTrue(raid_wcl.local_credentials_enabled(root))
+                self.assertFalse(raid_wcl.local_credentials_enabled(Path(tmp) / "elsewhere"))
+
+
+class WindowPlacement(unittest.TestCase):
+    def test_maximize_fills_the_work_area_not_the_taskbar(self):
+        import tkinter as tk
+
+        from raid_gui_layout import fill_work_area
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(str(e))
+        self.addCleanup(root.destroy)
+        win = tk.Toplevel(root)
+        win.geometry("300x200+50+50")
+        root.update()
+        # A taskbar along the bottom of a 1920x1080 monitor leaves 1920x1040 usable.
+        with mock.patch("raid_gui_layout.monitor_work_area", return_value=(0, 0, 1920, 1040)):
+            self.assertTrue(fill_work_area(win))
+        root.update()
+        border = max(0, win.winfo_rootx() - win.winfo_x())
+        title = max(0, win.winfo_rooty() - win.winfo_y())
+        self.assertEqual(win.winfo_width(), 1920 - 2 * border)
+        self.assertEqual(win.winfo_height(), 1040 - title - border)
+        with mock.patch("raid_gui_layout.monitor_work_area", return_value=None):
+            self.assertFalse(fill_work_area(win))  # not Windows: caller maximizes normally
+
+    def test_centres_over_the_owner_on_its_own_monitor(self):
+        from raid_gui_layout import place_window
+
+        second = (1920, 0, 1920, 1040)  # a monitor to the right of the main one
+        owner = (2300, 200, 1000, 700)
+        self.assertEqual(place_window((600, 400), second, owner), (2500, 350))
+
+    def test_stays_inside_the_monitor(self):
+        from raid_gui_layout import place_window
+
+        second = (1920, 0, 1920, 1040)
+        # Owner dragged half off the left edge of the second monitor.
+        self.assertEqual(place_window((600, 400), second, (1500, 900, 800, 600))[0], 1920)
+        # Owner near the bottom-right corner.
+        x, y = place_window((600, 400), second, (3500, 1000, 400, 400))
+        self.assertEqual((x + 600, y + 400), (3840, 1040))
+        # A monitor to the left of the main one has negative coordinates.
+        left = (-1280, 0, 1280, 1024)
+        self.assertEqual(place_window((600, 400), left, (-1100, 100, 800, 600)), (-1100 + 100, 200))
+
+    def test_without_an_owner_it_centres_on_the_monitor(self):
+        from raid_gui_layout import place_window
+
+        self.assertEqual(place_window((800, 600), (1920, 0, 1920, 1080)), (2480, 240))
+
+    def test_window_larger_than_monitor_is_pinned_to_its_corner(self):
+        from raid_gui_layout import place_window
+
+        self.assertEqual(
+            place_window((3000, 2000), (100, 50, 1000, 800), (0, 0, 10, 10)), (100, 50)
+        )
+
+    def test_fit_window_opens_on_the_owners_monitor(self):
+        try:
+            import tkinter as tk
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        from raid_gui_layout import fit_window, place_window
+
+        try:
+            root.geometry("600x400+100+80")
+            root.update()
+            top = tk.Toplevel(root)
+            monitor = (1000, 0, 1200, 900)
+            with mock.patch("raid_gui_layout.monitor_work_area", return_value=monitor):
+                fit_window(top, (500, 300), (300, 200))
+            top.update_idletasks()
+            size, x, y = top.geometry().split("+")[0], *map(int, top.geometry().split("+")[1:])
+            self.assertEqual(size, "500x300")
+            # Wanted: centred over the owner but never outside the chosen monitor.
+            owner_bounds = (
+                root.winfo_rootx(),
+                root.winfo_rooty(),
+                root.winfo_width(),
+                root.winfo_height(),
+            )
+            self.assertEqual((x, y), place_window((500, 300), monitor, owner_bounds))
+            # The monitor's size, not the main screen's, limits the window.
+            with mock.patch("raid_gui_layout.monitor_work_area", return_value=(0, 0, 400, 300)):
+                small = tk.Toplevel(root)
+                fit_window(small, (900, 700), (200, 150))
+            small.update_idletasks()
+            self.assertEqual(small.geometry().split("+")[0], "340x200")
+        finally:
+            root.destroy()
+
+
+class FakeGitHub:
+    """A small stand-in for the parts of GitHub's Contents API the team store uses."""
+
+    def __init__(self, repo="guild/rosters", token="secret", push=True, branch=None):
+        import base64
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        self.repo, self.token, self.push, self.branch = repo, token, push, branch
+        self.files = {}
+        self.requests = []
+        self.conflicts = 0  # answer this many writes with 409 first
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, status, body=b"", kind="application/json"):
+                if not isinstance(body, bytes):
+                    body = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def route(self):
+                url = urlparse(self.path)
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                outer.requests.append((self.command, unquote(url.path), query))
+                if self.headers.get("Authorization") != f"Bearer {outer.token}":
+                    self.send(401, {"message": "Bad credentials"})
+                    return None
+                prefix = f"/repos/{outer.repo}"
+                if not url.path.startswith(prefix):
+                    self.send(404, {"message": "Not Found"})
+                    return None
+                return unquote(url.path[len(prefix) :]), query
+
+            def do_GET(self):
+                got = self.route()
+                if got is None:
+                    return
+                path, query = got
+                if path == "":  # the repository itself; GitHub ignores ?ref= here
+                    self.send(200, {"full_name": outer.repo, "permissions": {"push": outer.push}})
+                    return
+                if path.startswith("/branches/"):
+                    known = path[len("/branches/") :] == (outer.branch or "main")
+                    self.send(200 if known else 404, {"message": "" if known else "Not Found"})
+                    return
+                if outer.branch and query.get("ref") not in (None, outer.branch):
+                    self.send(404, {"message": "No commit found for the ref " + query["ref"]})
+                    return
+                rel = path[len("/contents/") :].strip("/") if path.startswith("/contents") else ""
+                if rel in outer.files:
+                    raw = "raw" in self.headers.get("Accept", "")
+                    if raw:
+                        self.send(200, outer.files[rel], "application/vnd.github.raw+json")
+                    else:
+                        encoded = base64.b64encode(outer.files[rel]).decode()
+                        self.send(200, {"name": rel.rsplit("/", 1)[-1], "content": encoded})
+                    return
+                listing = {}
+                for name in outer.files:
+                    if rel == "" or name.startswith(rel + "/"):
+                        rest = name[len(rel) + 1 :] if rel else name
+                        head, _, tail = rest.partition("/")
+                        listing[head] = "dir" if tail else "file"
+                if not listing:
+                    self.send(404, {"message": "Not Found"})
+                    return
+                self.send(
+                    200,
+                    [
+                        {"name": n, "type": t, "path": f"{rel}/{n}".lstrip("/")}
+                        for n, t in sorted(listing.items())
+                    ],
+                )
+
+            def do_PUT(self):
+                got = self.route()
+                if got is None:
+                    return
+                path, _ = got
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if not outer.push:
+                    self.send(403, {"message": "Resource not accessible by personal access token"})
+                    return
+                if outer.conflicts:
+                    outer.conflicts -= 1
+                    self.send(409, {"message": "is at abc but expected def"})
+                    return
+                if outer.branch and body.get("branch") not in (None, outer.branch):
+                    self.send(404, {"message": "Branch not found"})
+                    return
+                rel = path[len("/contents/") :]
+                if rel in outer.files and not body.get("sha"):
+                    self.send(422, {"message": 'Invalid request.\n\n"sha" wasn\'t supplied.'})
+                    return
+                outer.files[rel] = base64.b64decode(body["content"])
+                self.send(201, {"content": {"path": rel}})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TeamGitHubStore(TeamFixture, unittest.TestCase):
+    """Team files kept in a private GitHub repository (against a local stand-in server)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeGitHub()
+        self.addCleanup(self.fake.close)
+        self.store = self.new_store()
+        self.repo = self.team.TeamRepo(self.store)
+
+    def new_store(self, **overrides):
+        args = dict(repo="guild/rosters", token="secret", branch="", api=self.fake.url)
+        args.update(overrides)
+        return self.team.GitHubStore(**args)
+
+    def test_check_accepts_a_good_token_and_explains_bad_ones(self):
+        self.store.check()
+        for kwargs, words in (
+            (dict(token="wrong"), "rejected the access token"),
+            (dict(repo="guild/other"), "could not find"),
+            (dict(repo="not a repo"), "owner/name"),
+            (dict(token=""), "access token"),
+        ):
+            with self.assertRaisesRegex(self.team.TeamError, words, msg=str(kwargs)):
+                self.new_store(**kwargs).check()
+        self.fake.push = False
+        with self.assertRaisesRegex(self.team.TeamError, "only read"):
+            self.store.check()
+
+    def test_mistyped_branch_is_reported_instead_of_looking_empty(self):
+        self.fake.branch = "rosters"
+        self.new_store(branch="rosters").check()
+        bad = self.new_store(branch="rostres")
+        self.assertEqual(self.team.TeamRepo(bad).weeks(), [])  # a listing alone cannot tell
+        with self.assertRaisesRegex(self.team.TeamError, "no branch named rostres"):
+            bad.check()
+
+    def test_refresh_downloads_only_new_rosters(self):
+        settings = dict(backend="github", repo="guild/rosters", token="secret", branch="")
+        self.addCleanup(self.team._github_stores.clear)
+        with (
+            mock.patch.object(self.team, "GITHUB_API", self.fake.url),
+            mock.patch.object(
+                self.team.GitHubStore.__init__, "__defaults__", ("", self.fake.url, 20)
+            ),
+        ):
+            self.team.save_proposal(self.repo, self.build(), "Ann", "one")
+            self.team.open_repo(settings).proposals(self.week)
+            self.team.save_proposal(self.repo, self.build(), "Bea", "two")
+            self.fake.requests.clear()
+            found, _ = self.team.open_repo(settings).proposals(self.week)
+        self.assertEqual(len(found), 2)
+        reads = [path for method, path, _ in self.fake.requests if path.endswith(".json")]
+        self.assertEqual(len(reads), 1, reads)
+        self.assertIn("two", reads[0])
+
+    def test_unreachable_github_is_a_plain_message(self):
+        dead = self.new_store(api="http://127.0.0.1:9", timeout=2)
+        with self.assertRaisesRegex(self.team.TeamError, "Cannot reach GitHub"):
+            dead.check()
+
+    def test_files_are_created_once_and_never_replaced(self):
+        first = self.store.create("weeks/2026-12-22/a.json", b"1")
+        self.assertEqual(first, "weeks/2026-12-22/a.json")
+        with self.assertRaises(FileExistsError):
+            self.store.create("weeks/2026-12-22/a.json", b"2")
+        self.assertEqual(self.fake.files["weeks/2026-12-22/a.json"], b"1")
+        self.assertEqual(
+            self.store.create("weeks/2026-12-22/a.json", b"3", unique=True),
+            "weeks/2026-12-22/a-2.json",
+        )
+        self.assertEqual(
+            self.store.create("weeks/2026-12-22/a.json", b"4", unique=True),
+            "weeks/2026-12-22/a-3.json",
+        )
+        self.assertEqual(self.fake.files["weeks/2026-12-22/a.json"], b"1")
+        for bad in ("../x.json", "a/../x.json", "a\\b.json", "C:/x.json", "/etc/x"):
+            with self.assertRaises(self.team.TeamError, msg=bad):
+                self.store.create(bad, b"x")
+
+    def test_listing_reading_and_empty_repository(self):
+        self.assertEqual(self.store.listdir("weeks"), [])  # nothing yet: not an error
+        self.assertEqual(self.store.listdirs("weeks"), [])
+        self.store.create("weeks/2026-12-22/week.json", b"{}")
+        self.store.create("weeks/2026-12-22/proposals/b.json", b"B")
+        self.store.create("weeks/2026-12-22/proposals/a.json", b"A")
+        self.fake.files["weeks/2026-12-22/proposals/.hidden.json"] = b"x"
+        self.fake.files["weeks/2026-12-22/proposals/c.json.part"] = b"x"
+        self.assertEqual(self.store.listdirs("weeks"), ["2026-12-22"])
+        self.assertEqual(self.store.listdir("weeks/2026-12-22"), ["week.json"])
+        self.assertEqual(self.store.listdir("weeks/2026-12-22/proposals"), ["a.json", "b.json"])
+        fresh = self.new_store()  # a different officer's computer
+        self.assertEqual(fresh.read("weeks/2026-12-22/proposals/b.json"), b"B")
+        with self.assertRaisesRegex(self.team.TeamError, "was not found"):
+            fresh.read("weeks/2026-12-22/proposals/nope.json")
+
+    def test_written_files_are_remembered_instead_of_fetched_again(self):
+        fresh = self.new_store()
+        fresh.create("weeks/2026-12-22/a.json", b"1")
+        before = len(self.fake.requests)
+        self.assertEqual(fresh.read("weeks/2026-12-22/a.json"), b"1")
+        self.assertEqual(fresh.read("weeks/2026-12-22/a.json"), b"1")
+        self.assertEqual(len(self.fake.requests), before)
+        other = self.new_store()
+        other.read("weeks/2026-12-22/a.json")
+        other.read("weeks/2026-12-22/a.json")
+        self.assertEqual(len(self.fake.requests), before + 1)
+
+    def test_a_simultaneous_commit_is_retried(self):
+        self.fake.conflicts = 2
+        with mock.patch("raid_team.time.sleep"):
+            self.assertEqual(
+                self.store.create("weeks/2026-12-22/a.json", b"1"), "weeks/2026-12-22/a.json"
+            )
+        self.fake.conflicts = 50
+        with (
+            mock.patch("raid_team.time.sleep"),
+            self.assertRaisesRegex(self.team.TeamError, "busy"),
+        ):
+            self.store.create("weeks/2026-12-22/b.json", b"1")
+
+    def test_a_token_without_write_permission_says_what_to_change(self):
+        self.fake.push = False
+        with self.assertRaisesRegex(self.team.TeamError, "Read and write"):
+            self.store.create("weeks/2026-12-22/a.json", b"1")
+
+    def test_expired_token_mid_session(self):
+        self.fake.token = "rotated"
+        with self.assertRaisesRegex(self.team.TeamError, "new team code"):
+            self.store.listdir("weeks")
+
+    def test_branch_is_used_for_reads_and_writes(self):
+        self.fake.branch = "rosters"
+        good = self.new_store(branch="rosters")
+        good.create("weeks/2026-12-22/a.json", b"1")
+        self.assertEqual(good.listdir("weeks/2026-12-22"), ["a.json"])
+        bad = self.new_store(branch="nope")
+        with self.assertRaisesRegex(self.team.TeamError, "branch nope"):
+            bad.create("weeks/2026-12-22/b.json", b"1")
+
+    def test_open_repo_picks_the_store_from_the_settings(self):
+        settings = dict(backend="github", repo="guild/rosters", token="secret", branch="")
+        with mock.patch.object(self.team, "GITHUB_API", self.fake.url):
+            repo = self.team.open_repo(settings)
+        self.assertIsInstance(repo.store, self.team.GitHubStore)
+        with mock.patch.object(self.team, "GITHUB_API", self.fake.url):
+            with self.assertRaises(self.team.TeamError):
+                self.team.open_repo(dict(settings, token="wrong"))
+        (self.tmp / "shared").mkdir()
+        folder = self.team.open_repo(dict(backend="folder", folder=str(self.tmp / "shared")))
+        self.assertIsInstance(folder.store, self.team.FolderStore)
+
+    def test_whole_team_flow_over_github(self):
+        author = self.build()
+        self.swap_in_bench(author)
+        name = self.team.save_proposal(self.repo, author, "Ann", "over github")
+        later = self.team.save_proposal(self.repo, author, "Bob", "second")
+        self.assertEqual(self.repo.weeks(), [self.week])
+        # A second officer's computer: its own store object, nothing cached.
+        officer = self.team.TeamRepo(self.new_store())
+        found, problems = officer.proposals(self.week)
+        self.assertEqual((len(found), problems), (2, []))
+        info = officer.week_info(self.week)
+        self.assertEqual(len(info["signups"]), len(author.rows))
+        doc = officer.load_proposal(self.week, name)
+        other = self.build()
+        report = self.team.import_proposal(other, doc, name)
+        self.assertEqual((report["placed"], report["total"]), (20, 20))
+        self.assertEqual(self.seats(other), self.seats(author))
+        officer.set_final(self.week, later, "Ceredwyn")
+        officer.set_final(self.week, None, "Ceredwyn")
+        officer.set_final(self.week, name, "Ceredwyn")
+        self.assertEqual(self.repo.current_final(self.week)["proposal"], name)
+        self.assertEqual(len(self.repo.finals(self.week)[0]), 3)
+        with self.assertRaises(self.team.TeamError):
+            officer.set_final(self.week, "missing.json", "Ceredwyn")
+        self.assertEqual(
+            sorted(k for k in self.fake.files if k.endswith("week.json")),
+            [f"weeks/{self.week}/week.json"],
+        )
+
+    def test_archiving_over_github(self):
+        from datetime import date
+
+        week = "2026-12-15"
+        self.assertEqual(self.repo.archived_weeks(), set())  # no archive folder yet
+        self.repo.set_archived(week, True, "Ann", today=date(2026, 12, 23))
+        officer = self.team.TeamRepo(self.new_store())
+        self.assertEqual(officer.archived_weeks(), {week})
+        officer.set_archived(week, False, "Bob")
+        self.assertEqual(self.repo.archived_weeks(), set())
+
+    def test_the_token_is_only_sent_as_a_header(self):
+        self.store.create("weeks/2026-12-22/a.json", b"1")
+        self.assertTrue(all("secret" not in path for _, path, _ in self.fake.requests))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,11 @@
+# Private data: never commit (Discord IDs, attendance, saved keys, team token).
+data/*.json
+data/*.txt
 .venv/
+.build-venv/
+build_exe/
+dist/
 __pycache__/
-*.py[cod]
-/data/*
-!/data/.gitkeep
-/dev/
-wcl_credentials.json
+.ruff_cache/
+selftest_result.txt
+dev/dev_raid_events.json

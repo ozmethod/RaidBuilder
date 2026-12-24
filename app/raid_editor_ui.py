@@ -42,9 +42,11 @@ def move_with_confirmation(editor, source, target, parent):
 
 
 class RosterEditorDialog:
-    def __init__(self, app):
+    def __init__(self, app, proposal=None, base=None):
         self.app = app
-        self.editor = RosterEditor(app.result, app.last_successful_request)
+        self.base = base  # (signups-only result, request) when no schedule was built
+        self.editor = RosterEditor(*(base or (app.result, app.last_successful_request)))
+        self.import_report = self.load_proposal(proposal)
         self.window = tk.Toplevel(app.root)
         self.window.title("Edit raid rosters")
         fit_window(self.window, (1090, 700), (820, 520))
@@ -126,11 +128,15 @@ class RosterEditorDialog:
             buttons, text="Apply changes", style="Accent.TButton", command=self.apply
         )
         self.apply_btn.pack(side="right")
+        ttk.Button(buttons, text="Save proposal…", command=self.save_proposal).pack(
+            side="right", padx=8
+        )
         ttk.Button(buttons, text="Discard / close", command=self.window.destroy).pack(
             side="right", padx=8
         )
         pin_footer(buttons, content, status)
         self.refresh()
+        self.announce_import()
 
     def refresh(self):
         selected = self.nodes.get(self.tree.selection()[0]) if self.tree.selection() else None
@@ -221,7 +227,7 @@ class RosterEditorDialog:
         self.warning.configure(state="normal")
         self.warning.delete("1.0", "end")
         self.warning.insert(
-            "1.0", "\n".join(current["warnings"]) or "No role shortages or raids below 90% fill."
+            "1.0", "\n".join(current["warnings"]) or "No role shortages or raids that are not full."
         )
         self.warning.configure(state="disabled")
         self.undo_btn.configure(state="normal" if ed.history else "disabled")
@@ -390,6 +396,35 @@ class RosterEditorDialog:
             messagebox.showwarning("Role not allowed", str(e), parent=self.window)
         self.refresh()
 
+    def load_proposal(self, proposal):
+        """Fill the draft from a team proposal (raises before any window exists)."""
+        if not proposal:
+            return None
+        import raid_team
+
+        doc, name = proposal
+        return raid_team.import_proposal(self.editor, doc, name)
+
+    def save_proposal(self):
+        from raid_team_ui import save_from_editor
+
+        save_from_editor(self)
+
+    def announce_import(self):
+        """Tell the officer what a team proposal brought in, once the window is up."""
+        if not self.import_report:
+            return
+        from raid_team_ui import import_notice
+
+        text, extra, notes = import_notice(self.import_report)
+        self.status.set(" ".join([text, *extra]))
+        if notes or extra:
+            detail = "\n".join([text, *extra, "", *(["Left open:"] if notes else []), *notes[:25]])
+            self.window.after(
+                150,
+                lambda: messagebox.showinfo("Team proposal loaded", detail, parent=self.window),
+            )
+
     def undo(self):
         self.editor.undo()
         self.status.set("Undid last edit.")
@@ -414,6 +449,9 @@ class RosterEditorDialog:
                 parent=self.window,
             ):
                 return
+        if self.base:
+            self.app.last_successful_request = self.base[1]
+            self.app.adopt_recruits(self.base[1])
         self.app.result = edited
         self.window.destroy()
         self.app.render()

@@ -1,18 +1,5 @@
 """Shared signup normalization; never changes a player's event availability."""
 
-import csv
-
-# Retain the legacy implementation for developer regression coverage. Neither
-# the GUI nor configuration exposes a way to enable it in normal builds.
-CSV_ENABLED = False
-
-
-def require_signup_mode(mode):
-    if mode == "events" or (mode == "csv" and CSV_ENABLED):
-        return
-    raise ValueError("Use Raid-Helper event links, IDs or saved JSON files.")
-
-
 SIGNED = {"yes", "y", "x", "1", "true", "signed"}
 ABSENT = {"absent", "abs"}
 SIGNUP_WEIGHTS = {
@@ -33,13 +20,6 @@ ROLE_ALIASES = {
     "damage": "dps",
     "d": "dps",
 }
-
-
-def read_signup_csv(path):
-    """Read signup rows using the same encoding for the CLI and GUI worker."""
-    require_signup_mode("csv")
-    with open(path, newline="", encoding="utf-8-sig") as file:
-        return list(csv.DictReader(file))
 
 
 def canonical_spec(cls, spec):

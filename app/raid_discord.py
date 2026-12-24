@@ -3,8 +3,6 @@
 import re
 from pathlib import Path
 
-import raid_signup_profiles as signup_profiles
-
 ROLE_LABELS = {"tank": "Tank", "healer": "Healer", "dps": "DPS"}
 CLASS_COLORS = {
     "warrior": "#c79c6e",
@@ -21,23 +19,17 @@ LIMIT = 2000
 
 
 def discord_ids(result):
-    """Only use verified Raid-Helper userId provenance or explicit CSV discord_id."""
+    """{player id: Discord ID} for signups with a verified Raid-Helper user ID only."""
     ids = {}
-    source = result.get("profile_source")
+    if result.get("profile_source") != "raid-helper":
+        return ids
     for row in result.get("planning_rows", []):
         row = {str(k).lower().strip(): str(v or "").strip() for k, v in row.items() if k}
         uid = row.get("player", "")
         if not uid or uid.startswith("gui-extra-") or row.get("hypothetical") == "yes":
             continue
-        did = (
-            uid
-            if source == "raid-helper" and row.get("profile_id_stable") == "yes"
-            else row.get("discord_id", "")
-            if source == "csv" and signup_profiles.CSV_ENABLED
-            else ""
-        )
-        if re.fullmatch(r"[1-9][0-9]{14,19}", did):
-            ids[uid] = did
+        if row.get("profile_id_stable") == "yes" and re.fullmatch(r"[1-9][0-9]{14,19}", uid):
+            ids[uid] = uid
     return ids
 
 

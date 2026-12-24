@@ -7,6 +7,7 @@ import tkinter as tk
 from collections import Counter
 from tkinter import messagebox, simpledialog, ttk
 
+import raid_log
 from player_profiles import require_active_source
 from raid_gui_layout import (
     VACANT_ROW,
@@ -17,6 +18,7 @@ from raid_gui_layout import (
     scrollable_form,
     wrap_label,
 )
+from raid_paths import FROZEN
 from raid_wcl import (
     LOOKUP_WATCHDOG_SECONDS,
     ZONES,
@@ -25,6 +27,7 @@ from raid_wcl import (
     WCLQuotaError,
     WCLRequestCache,
     character_reference,
+    guild_reference,
     load_local_credentials,
     local_credentials_enabled,
     metric_for,
@@ -211,6 +214,11 @@ def parse_sort_rows(rows, column, reverse=False, numeric=False, combined=False):
     return [row for _, row in sorted(scored, key=lambda v: v[0], reverse=reverse)] + missing
 
 
+# Guild import is untested against the live WCL API, so it is offered only when
+# running from source, never in the packaged .exe.
+SHOW_GUILD_IMPORT = not FROZEN
+
+
 class WCLDialog:
     def __init__(self, app, result=None, config=None, saved_only=False):
         self.app = app
@@ -348,13 +356,16 @@ class WCLDialog:
         self.tree.bind("<Double-1>", self.open_player_profile)
         table.pack(fill="both", expand=True)
         footer = ttk.Frame(outer)
-        for label, command in (
-            ("Import characters from raid log…", self.import_report),
+        footer_buttons = [("Import characters from raid log…", self.import_report)]
+        if SHOW_GUILD_IMPORT:
+            footer_buttons.append(("Import guild characters (level 60)…", self.import_guild))
+        footer_buttons += [
             ("Link selected…", self.link),
             ("Unlink selected", self.unlink),
             ("Refresh selected", lambda: self.refresh(False)),
             ("Refresh all linked", lambda: self.refresh(True)),
-        ):
+        ]
+        for label, command in footer_buttons:
             b = ttk.Button(footer, text=label, command=command)
             b.pack(side="left", padx=3)
             self.buttons.append(b)
@@ -775,6 +786,7 @@ class WCLDialog:
             except WCLError as e:
                 events.put(("link_error", str(e)))
             except Exception:
+                raid_log.write("Warcraft Logs task")
                 events.put(
                     ("link_error", "Unexpected character lookup failure. Existing links retained.")
                 )
@@ -844,8 +856,60 @@ class WCLDialog:
             except WCLError as e:
                 events.put(("report_error", str(e)))
             except Exception:
+                raid_log.write("Warcraft Logs task")
                 events.put(
                     ("report_error", "Unexpected report lookup failure. Existing links retained.")
+                )
+            else:
+                if not stop.is_set():
+                    events.put(("report_result", result))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.window.after(100, self.poll_report)
+
+    def import_guild(self):
+        if self.running:
+            return
+        if not self.targets and getattr(self, "profile_import_enabled", False) is not True:
+            messagebox.showinfo(
+                "No signup rows",
+                "Load signup sources first so guild characters can be matched.",
+                parent=self.window,
+            )
+            return
+        raw = simpledialog.askstring(
+            "Import guild characters",
+            "Paste your Warcraft Logs guild page URL (for example "
+            "forever.warcraftlogs.com/guild/id/12345) or the guild's numeric ID. Only level 60 "
+            "characters are listed when WCL reports levels. Nothing is saved until you review the matches.",
+            parent=self.window,
+        )
+        if raw is None:
+            return
+        try:
+            guild_reference(raw)
+            client = self.new_client()
+        except ValueError as e:
+            messagebox.showerror("Could not import", str(e), parent=self.window)
+            return
+        events, stop = self.begin_lookup("Authenticating with WCL")
+
+        def work():
+            try:
+                client.authenticate()
+                if stop.is_set():
+                    return
+                result = client.guild_roster(
+                    raw,
+                    progress=lambda message: events.put(("stage", message)),
+                    cancelled=stop.is_set,
+                )
+            except WCLError as e:
+                events.put(("report_error", str(e)))
+            except Exception:
+                raid_log.write("Warcraft Logs task")
+                events.put(
+                    ("report_error", "Unexpected guild lookup failure. Existing links retained.")
                 )
             else:
                 if not stop.is_set():
@@ -871,9 +935,7 @@ class WCLDialog:
                 messagebox.showerror("Could not import report", event[1], parent=self.window)
                 return
             result = event[1]
-            self.end_lookup(
-                f"Retrieved {len(result['characters'])} ranked characters. Review suggested links."
-            )
+            self.end_lookup(report_summary(result))
             ReportImportDialog(self, result)
             return
 
@@ -980,6 +1042,7 @@ class WCLDialog:
                     events.put(("auth_error", str(e)))
                     return
                 except Exception:
+                    raid_log.write("Warcraft Logs task")
                     events.put(("auth_error", "Unexpected authentication failure."))
                     return
                 for index, uid, target, ident in jobs:
@@ -1001,6 +1064,7 @@ class WCLDialog:
                         if e.stop:
                             break
                     except Exception:
+                        raid_log.write("Warcraft Logs task")
                         events.put(
                             ("error", index, "Unexpected lookup failure. Saved score retained.")
                         )
@@ -1096,6 +1160,31 @@ class WCLDialog:
         self.app.update_calculate_button()
 
 
+def report_summary(result):
+    """One status line for a finished report or guild read, including anything skipped."""
+    count = len(result["characters"])
+    if result.get("kind") != "guild":
+        return f"Retrieved {count} ranked characters. Review suggested links."
+    skipped = result["skipped"]
+    notes = []
+    if result["level_filtered"]:
+        if skipped["level"]:
+            notes.append(f"{skipped['level']} below level 60 left out")
+        if skipped["unknown_level"]:
+            notes.append(f"{skipped['unknown_level']} with no level shown included")
+    else:
+        notes.append("WCL gave no level data, so all levels are listed")
+    if skipped["class_"]:
+        notes.append(f"{skipped['class_']} of unsupported class left out")
+    if result["truncated"]:
+        notes.append("only the first 1,000 characters were read")
+    return (
+        f"Retrieved {count} guild characters"
+        + (f" ({'; '.join(notes)})" if notes else "")
+        + ". Review suggested links."
+    )
+
+
 class ReportImportDialog:
     """Review every proposed report link, including manual alias matches."""
 
@@ -1134,7 +1223,8 @@ class ReportImportDialog:
         wrap_label(
             ttk.Label(
                 outer,
-                text=f"{report['zone']} · {report['title']} · {len(self.characters)} ranked characters",
+                text=f"{report['zone']} · {report['title']} · {len(self.characters)} "
+                + ("guild characters" if report.get("kind") == "guild" else "ranked characters"),
             ),
             1050,
         ).pack(fill="x", pady=(3, 4))
