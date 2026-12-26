@@ -3,7 +3,14 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from raid_editor import LOCKED_BENCH_GROUP, AssignmentConflict, RosterEditor, UnsignedAssignment
+from raid_editor import (
+    LOCKED_BENCH_GROUP,
+    AssignmentConflict,
+    RaidLeadRemoved,
+    RosterEditor,
+    RuleBroken,
+    UnsignedAssignment,
+)
 from raid_gui_layout import (
     ACCENT,
     CARD,
@@ -34,11 +41,111 @@ def move_with_confirmation(editor, source, target, parent):
                 return False
             approvals["allow_unsigned"] = True
         except AssignmentConflict as e:
+            title = "Resolve raid assignment conflicts?"
+            if e.can_keep:
+                answer = messagebox.askyesnocancel(title, str(e), parent=parent, default="cancel")
+                if answer is None:
+                    return False
+            else:
+                answer = messagebox.askyesno(title, str(e), parent=parent, default="no")
+                if not answer:
+                    return False
+            approvals["resolve_conflicts" if answer else "keep_conflicts"] = True
+        except RaidLeadRemoved as e:
             if not messagebox.askyesno(
-                "Resolve raid assignment conflicts?", str(e), parent=parent, default="no"
+                "No raid lead left — proceed?",
+                str(e),
+                parent=parent,
+                default="no",
+                icon="warning",
             ):
                 return False
-            approvals["resolve_conflicts"] = True
+            approvals["allow_no_lead"] = True
+        except RuleBroken as e:
+            if not confirm_rule_break(e, parent):
+                return False
+            approvals["allow_rule_break"] = True
+
+
+def moved_text(dropped):
+    """The status line after a move."""
+    return " ".join(
+        [f"{note} (unfinished)." for note in dropped]
+        + ["Draft updated. Review the score and warnings before applying."]
+    )
+
+
+def confirm_rule_break(error, parent):
+    return messagebox.askyesno(
+        "Raid rule broken — proceed?", str(error), parent=parent, default="no", icon="warning"
+    )
+
+
+class MoveList:
+    """The moves that changed the draft score, oldest first.
+
+    Grows with its text and only gets a scrollbar once it reaches MAX_LINES.
+    """
+
+    MAX_LINES = 14
+    MAX_REASONS = 6
+
+    def __init__(self, parent, width):
+        ttk.Label(parent, text="Score changes", font=("Segoe UI", 12, "bold")).pack(
+            anchor="w", pady=(10, 0)
+        )
+        self.holder, self.text = scroll_text(
+            parent, wrap="word", height=1, width=width, relief="flat", font=("Segoe UI", 10)
+        )
+        self.scrollbar = next(
+            w for w in self.holder.winfo_children() if isinstance(w, ttk.Scrollbar)
+        )
+        self.scrollbar.grid_remove()
+        self.holder.pack(fill="x")
+        self.text.tag_configure("up", foreground="#7ddc9a")
+        self.text.tag_configure("down", foreground="#ff8f8f")
+        self.text.tag_configure("reason", foreground="#a7bdcf", lmargin1=14, lmargin2=26)
+        self.text.bind("<Configure>", self.resize)
+        self.size = None
+
+    def show(self, log):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        lines = [entry for entry in log if entry[1]]
+        for i, (note, change, reasons) in enumerate(lines):
+            self.text.insert("end", "\n" * (i > 0) + f"{change:+,}", "up" if change > 0 else "down")
+            self.text.insert("end", f"  {note}")
+            for points, reason in self.shortened(reasons):
+                self.text.insert("end", f"\n{points:+,}  {reason}", "reason")
+        if not lines:
+            self.text.insert("end", "No score changes yet.")
+        self.text.configure(state="disabled")
+        self.size = None
+        self.resize()
+        self.text.see("end")
+
+    def shortened(self, reasons):
+        """The largest reasons, with the small rest added up in one line."""
+        if len(reasons) <= self.MAX_REASONS:
+            return reasons
+        rest = reasons[self.MAX_REASONS - 1 :]
+        total = sum(points for points, _ in rest)
+        return [*reasons[: self.MAX_REASONS - 1], (total, f"{len(rest)} smaller changes")]
+
+    def resize(self, event=None):
+        """Fit the height to the wrapped text."""
+        width = self.holder.winfo_width()  # unlike the text's, not changed by the scrollbar
+        if width < 20 or width == self.size:
+            return
+        self.size = width
+        needed = self.text.count("1.0", "end", "update", "displaylines")
+        needed = needed[0] if isinstance(needed, tuple) else needed or 1
+        self.text.configure(height=min(needed, self.MAX_LINES))
+        if needed > self.MAX_LINES:
+            self.scrollbar.grid()
+        else:
+            self.scrollbar.grid_remove()
+        self.text.see("end")
 
 
 class RosterEditorDialog:
@@ -118,6 +225,7 @@ class RosterEditorDialog:
             right, wrap="word", height=6, width=30, relief="flat", font=("Segoe UI", 10)
         )
         warnings.pack(fill="x")
+        self.moves = MoveList(right, width=30)
         self.status = tk.StringVar(value="No changes yet.")
         status = wrap_label(ttk.Label(outer, textvariable=self.status), 1000)
         buttons = ttk.Frame(outer)
@@ -230,6 +338,7 @@ class RosterEditorDialog:
             "1.0", "\n".join(current["warnings"]) or "No role shortages or raids that are not full."
         )
         self.warning.configure(state="disabled")
+        self.moves.show(ed.log)
         self.undo_btn.configure(state="normal" if ed.history else "disabled")
         self.apply_btn.configure(state="normal" if ed.layout != ed.original_layout else "disabled")
         self.selection()
@@ -298,9 +407,9 @@ class RosterEditorDialog:
                 return
         except ValueError as e:
             self.status.set(str(e))
-            messagebox.showwarning("Move not allowed", str(e), parent=self.window)
+            messagebox.showwarning("Move not made", str(e), parent=self.window)
             return
-        self.status.set("Draft updated. Review the score and warnings before applying.")
+        self.status.set(moved_text(self.editor.dropped))
         self.refresh()
 
     def selected_node(self):
@@ -391,9 +500,14 @@ class RosterEditorDialog:
         if not node or node[1] is None or node[0][1] is None:
             return
         try:
-            self.editor.change_role(node[1], node[0], self.role.get().lower())
+            role = self.role.get().lower()
+            try:
+                self.editor.change_role(node[1], node[0], role)
+            except RuleBroken as e:
+                if confirm_rule_break(e, self.window):
+                    self.editor.change_role(node[1], node[0], role, allow_rule_break=True)
         except ValueError as e:
-            messagebox.showwarning("Role not allowed", str(e), parent=self.window)
+            messagebox.showwarning("Role not changed", str(e), parent=self.window)
         self.refresh()
 
     def load_proposal(self, proposal):
@@ -437,18 +551,27 @@ class RosterEditorDialog:
 
     def apply(self):
         delta = self.editor.current["score"] - self.editor.baseline["score"]
-        try:
-            edited = self.editor.result()
-        except ValueError as e:
-            messagebox.showwarning("Cannot apply incomplete roster", str(e), parent=self.window)
-            return
-        if delta <= -40:
+        problems = self.editor.apply_problems()
+        if problems or delta <= -40:
+            text = f"Score change: {delta:+,} points.\n\n"
+            if problems:
+                more = len(problems) - 15
+                text += "This roster is not complete or breaks raid rules:\n\n"
+                text += "\n".join(f"• {p}" for p in problems[:15])
+                text += f"\n…and {more} more" * (more > 0) + "\n\n"
             if not messagebox.askyesno(
                 "Apply these changes?",
-                f"Score change: {delta:+,} points.\n\nApply the edited schedule anyway?",
+                text + "Apply the edited schedule anyway?",
                 parent=self.window,
+                default="no",
+                icon="warning",
             ):
                 return
+        try:
+            edited = self.editor.result(allow_problems=bool(problems))
+        except ValueError as e:
+            messagebox.showwarning("Changes not applied", str(e), parent=self.window)
+            return
         if self.base:
             self.app.last_successful_request = self.base[1]
             self.app.adopt_recruits(self.base[1])

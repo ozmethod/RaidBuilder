@@ -1,7 +1,8 @@
 # WoW Forever Raid Builder — user guide
 
 Raid Builder turns your Raid-Helper signups into a weekly raid plan. It fills the
-10-player Barrow Deeps and 20-player Hyjal Summit raids on your two raid nights, puts
+10-player Barrow Deeps, 20-player Hyjal Summit and 40-player Onyxia raids, on whichever days
+your events are, puts
 players in sensible five-player parties, and gives you a roster you can adjust, share
 with the other officers and post to Discord.
 
@@ -47,6 +48,15 @@ progress bar and a timer, stays visible on every tab.
 1. **Setup:** paste the Raid-Helper event links (or IDs), one per line, for the week's
    raids. The week runs Tuesday to Monday, matching the game's weekly reset, so use events
    from a single week.
+   The program recognizes each raid by its name (Barrow, Hyjal, Onyxia or Ony) or size
+   ("20 Man") in the event's title. If the title doesn't say, it looks in the event's
+   description and then the channel name. If none of them say, a window asks you to pick the
+   raid. It remembers your pick until you click **Clear** or **Reset raid week**.
+   Raids can be on any day of that week, and each takes one night. If a raid takes two
+   nights, say so in its title: name both days ("Hyjal Tuesday/Wednesday") or write "two
+   nights". Its players then count as busy on both.
+   If you are running Onyxia as smaller groups, tick **Splits** and enter the
+   **# of Raiders** per group.
 2. Click **Build raid schedule**. It can take a few minutes; the progress bar shows how it is
    going and **Cancel** stops it. If you cancel, your earlier result is kept.
 3. **Raid rosters:** look over the rosters, parties, buffs, who is on the bench and any
@@ -71,16 +81,24 @@ looks the way it does.
 
 - A player is only placed in a raid they **signed up for**. A blank signup never counts as
   available, and marking *Absent* for one raid only rules out that raid.
-- Everyone can do **one raid per night**, and each raid (Barrow Deeps, Hyjal Summit) only
-  **once per week**, because that is how the weekly lockout works.
+- Everyone can do **one Barrow Deeps or Hyjal Summit raid per night**, and each raid only
+  **once per week**, because that is how the weekly lockout works. A two-night raid uses up
+  both of its nights.
+- **Onyxia is extra.** A player can do Onyxia and another raid on the same night. Only when
+  both events start at exactly the same time does the program make them choose.
 - Tentative players can be included or left out (Settings).
 
 **What makes a raid happen**
 
-- A raid is "ready" only when **every seat is filled** and it has enough tanks, healers and
+- A raid is "ready" only when **every seat is filled** (Onyxia is the exception, see below) and it has enough tanks, healers and
   damage dealers. Barrow Deeps needs all 10 seats, with 2 tanks, 2 to 3 healers and at
   least 5 damage dealers. Hyjal Summit needs all 20 seats, with 2 to 3 tanks, 4 to 6 healers
   and at least 10 damage dealers. A raid that is one player short is not scheduled.
+- Onyxia has 40 seats and can run with 35 or more players, with 2 to 3 tanks, 6 to 7 healers
+  and at least 25 damage dealers. It fills as many seats as it can, and the roster, the
+  editor, the report and the Discord picture show any empty ones. With **Splits** ticked it becomes as many full groups of your chosen size (6 to
+  40) as the signups can fill, each with 2 to 3 tanks and 4 to 7 healers. Anyone left over
+  is on the bench: 45 signups in splits of 20 make two raids and 5 on the bench.
 - If there are enough people for extra 10-player groups, the program adds them, but only once
   the earlier ones are full.
 - If a raid can't be made, it shows as **Incomplete — not scheduled**, with the seats still
@@ -93,8 +111,12 @@ biggest points come first:
 
 - **signup status:** each seat given to an **Available** player is worth the most, **Bench**
   almost as much, **Late** much less and **Tentative** nothing extra;
-- **everyone gets a raid:** a large bonus for each player placed in at least one raid;
-- **smaller bonuses and penalties:** getting both raid types, good raid and party buffs, an
+- **a raid lead in every raid:** a very large bonus for each raid that has at least one of the
+  players you marked as **Raid lead** (see Player profiles);
+- **everyone gets a raid:** a large bonus for each player placed in at least one raid
+  (a tentative signup doesn't earn it, and Onyxia doesn't count towards this or towards getting
+  both raid types);
+- **smaller bonuses and penalties:** good raid and party buffs, an
   even mix of melee and ranged, different tank and healer classes, and a boost for people who
   missed out in earlier weeks;
 - **friends and avoids:** settled last, and only where it costs the roster very little.
@@ -107,7 +129,8 @@ example a Warrior tank to Fury, or a Restoration Shaman to Elemental). Someone w
 tank or healer in one raid can also fill that role in another raid they signed up for on the
 same class. The program never places someone in a raid they did not sign up for. You can record a player's confirmed offspecs in their profile.
 
-**Buffs and parties.** Each five-player party is arranged so that the raid-wide buffs and the
+**Buffs and parties.** Tanks are grouped with melee, and healers with ranged, where possible.
+Each five-player party is arranged so that the raid-wide buffs and the
 party buffs (totems, auras and so on) are covered as well as possible for the people who
 benefit from them. The buff list lives in `config/buffs.json`.
 
@@ -129,25 +152,43 @@ bench. These buttons sit beside it:
 
 **The editor.** Raids are shown as boards of five-player parties with class-coloured player
 cards and role icons (shield for tank, cross for healer, blades for melee, bow or wand for
-ranged). The bench below is grouped as *10-man only*, *20-man only*, *Both*, and
-*Lockout conflict* (players already used elsewhere this week).
+ranged). The bench below is grouped as *10-man only*, *20-man only*, *Both*, *Onyxia only*, and
+*Lockout conflict* (players already used elsewhere this week). Only a complete raid, with every
+seat and required role filled, locks its players. Anyone in an unfinished raid also shows on
+the available bench. Placing them in another raid takes them out of the unfinished one,
+without asking.
 
 - **Drag** a player onto an open seat to move them, or onto another player to swap. You can
   also use **Move / swap selected**.
+- Raid leads show **RL** before their name. If a move takes the last raid lead out of a raid,
+  the program asks you to confirm.
 - Moving someone into a raid they did not sign up for asks you to confirm first, and is
   marked with a **!**. That choice only applies to this roster.
-- Moves that clash with another assignment ask whether the new move should win.
+- **No rule stops you.** If a change breaks a raid rule, the program says which one and asks
+  first: too many tanks or healers, a role the player didn't sign up for, an emptied raid, or an unfilled raid ahead of a later one. The warning stays in **Roster
+  warnings** until it is fixed.
+- If the player is already in a raid that clashes (same time, or the same raid twice in a
+  week), you can empty the old seat, keep both seats, or cancel.
+- The only limits are five players in a party and the size of the raid. Drop onto a player to
+  swap instead.
 - A live score shows how each change compares with the start. Changes that cost a lot of
-  points ask you to confirm. A raid with an empty seat or a missing role can't be applied.
+  points ask you to confirm. **Apply** also lists empty seats, missing roles and broken rules, and
+  asks whether to apply anyway.
+- **Score changes**, under the warnings, lists each move or role change that changed the score
+  and by how much. A swap also lists the reasons, such as a buff gained or lost, a signup that
+  counts for less, or a less even melee/ranged mix. Undoing a move takes it off the list.
 - **Undo**, **Reset** and **Discard** are always available. **Apply** puts your changes
   into the schedule and the reports.
 - **Board zoom** (60 to 160 percent, or Ctrl plus the mouse wheel) and **Maximize window**
-  help with big rosters.
+  help with big rosters. **Hide bench** at the top leaves only the raids on the board; use
+  **Move / swap selected…** if you need a bench player meanwhile. Nights with no scheduled raid are left out;
+  tick **Show nights without raids** to see them and who is on their bench.
 
-**PUGs and "1 additional raid".** If there aren't enough players for another raid, add
-**PUGs**, pretend players with a role, class and the nights they can come. After a
-successful build, **1 additional raid** works out the fewest PUGs that would make one more
-raid possible and adds them for you. Build again to include them. PUGs are never saved as
+**PUGs and the "1 additional" buttons.** If there aren't enough players for another raid, add
+**PUGs**, pretend players with a role, class and the raids and days they can come. After a
+successful build, **1 additional Barrow** or **1 additional Hyjal** works out the fewest PUGs
+that would make one more of that raid possible and adds them for you. Build again to include
+them. A second Hyjal can't be added to an event that already has one; it needs its own event. PUGs are never saved as
 real players and are never pinged.
 
 ## Players, profiles and preferences
@@ -158,10 +199,17 @@ Under **Player Management**:
   classes and specs they have signed up as, and notes. Records fill in by themselves every
   time you build a schedule. Tick **Low roster priority** to take away a player's "everyone
   gets a raid" and rotation bonuses (they can still be placed, just not preferred).
+  Tick **Raid lead** for everyone who can lead a raid. The program then tries hard to put at
+  least one of them in every raid, and tells you when a raid has none.
+  Anyone who posted a signup, or is called a leader in it ("Raid lead: Ana", "Ben (RL)", a
+  Discord mention), is ticked for you when you build a schedule. If that is wrong, untick them
+  and save; the program will not tick them again.
   Confirmed offspecs let the program use a spec you know they can play.
 - **Player relationships…** lets you mark two players as **Prefer together** or **Prefer
-  apart**. These are gentle: the program tries to honour them without making the rosters
-  noticeably worse.
+  apart**. This is about sharing a raid; which party they are in doesn't matter. Preferences
+  are gentle: the program tries to honour them without making the rosters
+  noticeably worse. They never take an important buff from a raid, unless another raid gets a
+  buff it didn't have.
 - **Warcraft Logs parses…** and **Attendance history…** are described below.
 
 ## Warcraft Logs parses
@@ -183,7 +231,10 @@ strong "parse night" raid.
 4. To use the scores, tick **Build one high-performance raid using saved Warcraft Logs
    parses** on Setup and choose the night and raid. The program still fills every raid it
    normally would; it then puts the best-performing players into the one you picked. Players
-   without logs count as an average player, not a poor one.
+   without logs count as low performers (a parse of 30).
+
+Onyxia has its own scores. They are always Warcraft Logs' 40-player Onyxia rankings, also
+when you run splits.
 
 ## Posting to Discord
 
@@ -194,6 +245,14 @@ After building, click **Discord export…** on the Raid rosters tab.
   verified Discord ID, and PUGs, are left out of the message.
 - The roster **picture** is previewed beside it. **Copy image** puts it on the clipboard, and
   **Save image…** or **Save all images…** saves it as a file.
+- Choose **All raids · image only** at the bottom of the list for one picture with every raid's
+  roster. It has no pings. It also lists two groups of people, if there are any:
+  - **Not rostered:** signed up this week but isn't in any raid.
+  - **Did not sign up:** has a Warcraft Logs parse on file for any raid but signed up for
+    nothing this week. Marking absent for any raid counts as signing up here.
+
+  Load all of the week's signups before you build, or people will look as if they didn't
+  sign up.
 - Opening the export also **records the week's attendance**, even if you close it without
   copying anything. Export the full week's roster, not a partial one: the latest export for a
   week replaces the earlier one.
@@ -208,12 +267,18 @@ list also has two entries per week:
 - **Unrostered players:** everyone who signed up that week but was in no raid.
 - **Players in only one raid:** everyone who got just one raid that week.
 
+Both lists are about Barrow Deeps and Hyjal Summit. Onyxia is tracked separately: a week
+with Onyxia also has **Onyxia: unrostered players**, and missing Onyxia only earns a boost
+for the next Onyxia.
+
 Tentative signups don't count as being left out. History is "presumed attendance" from the
 exported roster, not proof someone attended.
 
-**Use bench rotation** (Setup, on by default) uses this history so players who keep missing
-out get a boost, up to three weeks' worth. Turn it off to ignore the history for the next
-build.
+**Use bench rotation** (Setup, off by default) uses this history so players who keep missing
+out get a boost, up to three weeks' worth. It also decides who earns the bonus for getting both
+Barrow Deeps and Hyjal Summit: only players who could have had both last time but didn't.
+With it off, nobody earns that bonus. Tick it before building if you want that; otherwise
+the history is ignored.
 
 ## Working together: Team rosters
 
@@ -268,7 +333,7 @@ or night, they were already placed in another raid that night, they already have
 this week, or the roles they signed up for were already full.
 
 **There's an "Incomplete — not scheduled" raid.** There aren't enough players or enough tanks,
-healers or damage dealers for it. Add PUGs, use **1 additional raid**, or have more people
+healers or damage dealers for it. Add PUGs, use the **1 additional** buttons, or have more people
 sign up.
 
 **The roster wasn't what I wanted.** Drag players in the editor. The score and warnings tell

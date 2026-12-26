@@ -933,12 +933,9 @@
         {
           "role": "tank",
           "value": 3
-        },
-        {
-          "value": 1
         }
       ],
-      "note": "Armor. Each paladin can run only one aura at a time."
+      "note": "Armor. Only tanks count, so it earns nothing in a party without one. Each paladin can run only one aura at a time."
     },
     {
       "name": "Concentration Aura",

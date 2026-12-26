@@ -99,7 +99,10 @@ def monitor_work_area(window):
         user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
         user32.MonitorFromWindow.restype = wintypes.HANDLE
         user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
-        window.update_idletasks()
+        if not window.winfo_ismapped():
+            window.update_idletasks()
+        # With an open window, skip the update: it would draw a pop-up that is still
+        # being created before it has been placed, briefly on the main monitor.
         hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
         monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
         info = MonitorInfo()
@@ -129,33 +132,64 @@ def place_window(size, monitor, anchor=None):
     return x, y
 
 
+def owner_of(window):
+    """The nearest window this one belongs to that is on screen (or minimized), or None."""
+    master = window.master
+    while master is not None:
+        owner = master.winfo_toplevel()
+        try:
+            if owner.state() != "withdrawn" and (
+                owner.winfo_viewable() or owner.state() == "iconic"
+            ):
+                return owner
+        except tk.TclError:
+            return None
+        master = owner.master
+    return None
+
+
+def target_monitor(window, owner):
+    """The usable area of the monitor `window` should open on, and the owner's bounds."""
+    # Windows still knows the monitor of a minimized window, but not useful bounds.
+    monitor = monitor_work_area(owner or window)
+    if monitor is None:
+        monitor = (0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+    if owner is None or owner.state() == "iconic":
+        return monitor, None
+    return monitor, (
+        owner.winfo_rootx(),
+        owner.winfo_rooty(),
+        owner.winfo_width(),
+        owner.winfo_height(),
+    )
+
+
 def fit_window(window, preferred, minimum):
     """Size a window for the screen it will appear on and open it over its owner.
 
     Pop-ups appear on the monitor that holds the window they came from, not
     always on the main monitor.
     """
-    owner = None
-    master = window.master
-    if master is not None:
-        owner = master.winfo_toplevel()
-        try:
-            if not owner.winfo_viewable() or owner.state() == "iconic":
-                owner = None
-        except tk.TclError:
-            owner = None
-    monitor = monitor_work_area(owner or window)
-    if monitor is None:
-        monitor = (0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+    monitor, anchor = target_monitor(window, owner_of(window))
     (w, h), (mw, mh) = window_dimensions(monitor[2:], preferred, minimum)
     window.minsize(mw, mh)
-    anchor = (
-        (owner.winfo_rootx(), owner.winfo_rooty(), owner.winfo_width(), owner.winfo_height())
-        if owner is not None
-        else None
-    )
     x, y = place_window((w, h), monitor, anchor)
     window.geometry(f"{w}x{h}+{x}+{y}")
+
+
+def show_window(window):
+    """Show a window that is kept and reused, on the monitor its owner is on now.
+
+    A window that is already open stays where the user put it and only comes to the
+    front. One that was closed opens over its owner again, with the size it had.
+    """
+    if window.state() == "withdrawn":
+        window.update_idletasks()
+        size = tuple(int(v) for v in window.geometry().split("+")[0].split("-")[0].split("x"))
+        fit_window(window, size, window.minsize())
+    window.deiconify()
+    window.lift()
+    window.focus_set()
 
 
 def fill_work_area(window):

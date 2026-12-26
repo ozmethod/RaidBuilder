@@ -2,6 +2,8 @@
 
 from datetime import date, timedelta
 
+from raid_types import clash, for_events, is_separate, kind_label
+
 
 def week_label(week):
     start = date.fromisoformat(week)
@@ -36,12 +38,27 @@ def week_raids(history, week):
     snapshot = history["weeks"][week]
     players = snapshot["players"]
     raids = running_raids(snapshot)
-    by_night, by_type = {}, {}
+    by_player, by_type = {}, {}
     for raid in raids:
-        n, t = raid["night_key"], raid["raid_type"]
+        t = raid["raid_type"]
         for uid in raid["attendee_ids"]:
-            by_night[uid, n] = raid
+            by_player.setdefault(uid, []).append(raid)
             by_type[uid, t] = raid
+    types = {str(r["raid_type"]): None for r in raids}
+    rules = for_events(
+        {"nights": {r["night_key"]: None for r in raids}, "raids": types}, snapshot["events"]
+    )
+
+    def same_night(uid, n, t):
+        """The raid that kept this player out of (n, t) that night, if any."""
+        return next(
+            (
+                r
+                for r in by_player.get(uid, [])
+                if clash(rules, n, t, r["night_key"], r["raid_type"])
+            ),
+            None,
+        )
 
     def event_date(raid):
         n, t = raid["night_key"], raid["raid_type"]
@@ -97,7 +114,7 @@ def week_raids(history, week):
             )
             if signup is None:
                 continue
-            other = by_night.get((uid, n)) or by_type.get((uid, t))
+            other = same_night(uid, n, t) or by_type.get((uid, t))
             entry = {"name": player_name(uid), "status": signup["status"]}
             if other is not None:
                 day = event_date(other)
@@ -127,29 +144,50 @@ def week_raids(history, week):
     return output
 
 
-def week_unrostered(history, week):
+def separate_raids(history, week):
+    """Raid types run this week whose attendance is tracked on its own (Onyxia)."""
+    return sorted(
+        {
+            r["raid_type"]
+            for r in running_raids(history["weeks"][week])
+            if is_separate(r["raid_type"])
+        }
+    )
+
+
+def week_unrostered(history, week, separate=None):
     """Players who signed up for something this week but sit in no running raid all week.
+
+    Counts the core raids only, or with `separate` only that raid type.
 
     Returns [{"name", "status", "raids"}] sorted by name. Anyone rostered in any
     raid on any night of the week is left out, even if benched for another raid.
     Tentative signups are ignored: someone who was only tentative is not listed.
     """
     snapshot = history["weeks"][week]
-    raids = running_raids(snapshot)
+
+    def counted(raid_type):
+        return raid_type == separate if separate else not is_separate(raid_type)
+
+    raids = [r for r in running_raids(snapshot) if counted(r["raid_type"])]
     if not raids:
         return []
     rostered = {uid for raid in raids for uid in raid["attendee_ids"]}
     output = []
     for uid, person in snapshot["players"].items():
         # A tentative signup never counts as being left out of that raid.
-        signups = [s for s in person["signups"] if str(s["status"]).casefold() != "tentative"]
+        signups = [
+            s
+            for s in person["signups"]
+            if counted(s["raid_type"]) and str(s["status"]).casefold() != "tentative"
+        ]
         if uid in rostered or not signups:
             continue
         output.append(
             {
                 "name": person.get("name", uid),
                 "status": signups[0]["status"],
-                "raids": ", ".join(sorted({f"{s['raid_type']}-man" for s in signups})),
+                "raids": ", ".join(sorted({kind_label(s["raid_type"]) for s in signups})),
             }
         )
     output.sort(key=lambda entry: entry["name"].casefold())
@@ -157,12 +195,14 @@ def week_unrostered(history, week):
 
 
 def week_single_raid(history, week):
-    """Players who were rostered in exactly one raid all week, with that raid.
+    """Players who were rostered in exactly one core raid all week, with that raid.
 
     Returns [{"name", "raid", "date"}] sorted by name.
     """
     seen = {}  # by player ID: two people can share a character name
     for raid in week_raids(history, week):
+        if is_separate(raid["raid_type"]):
+            continue
         for member in raid["members"]:
             seen.setdefault(member["player_id"], []).append((member["name"], raid))
     output = [

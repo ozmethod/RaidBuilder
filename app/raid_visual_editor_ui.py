@@ -3,9 +3,10 @@
 import tkinter as tk
 from tkinter import font, ttk
 
+import raid_types
 from raid_discord import CLASS_COLORS
 from raid_editor import LOCKED_BENCH_GROUP, RosterEditor
-from raid_editor_ui import RosterEditorDialog, move_with_confirmation
+from raid_editor_ui import MoveList, RosterEditorDialog, move_with_confirmation, moved_text
 from raid_gui_layout import (
     fill_work_area,
     fit_window,
@@ -209,6 +210,22 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             toolbar, text="+", width=3, command=lambda: self.set_zoom(self.zoom + ZOOM_STEP)
         )
         self.zoom_in.pack(side="left")
+        # Remembered on the app, so reopening the editor in this session keeps it.
+        self.hide_bench = tk.BooleanVar(
+            master=self.window, value=getattr(app, "hide_bench", False) is True
+        )
+        ttk.Checkbutton(
+            toolbar, text="Hide bench", variable=self.hide_bench, command=self.toggle_bench
+        ).pack(side="left", padx=(18, 0))
+        self.show_empty_nights = tk.BooleanVar(
+            master=self.window, value=getattr(app, "show_empty_nights", False) is True
+        )
+        ttk.Checkbutton(
+            toolbar,
+            text="Show nights without raids",
+            variable=self.show_empty_nights,
+            command=self.toggle_empty_nights,
+        ).pack(side="left", padx=(18, 0))
         self.canvas = tk.Canvas(board, bg=BG, highlightthickness=0, confine=True)
         self.canvas.grid(row=1, column=0, sticky="nsew")
         ys = ttk.Scrollbar(board, orient="vertical", command=self.canvas.yview)
@@ -260,6 +277,7 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             right, wrap="word", height=5, width=25, relief="flat", font=("Segoe UI", 10)
         )
         warnings.pack(fill="x")
+        self.moves = MoveList(right, width=25)
         self.status = tk.StringVar(value="Drag onto a player to swap, or an open seat to move.")
         status = wrap_label(ttk.Label(outer, textvariable=self.status), 800)
         buttons = ttk.Frame(outer)
@@ -307,6 +325,36 @@ class VisualRosterEditorDialog(RosterEditorDialog):
                 f"{max(1, w.winfo_screenwidth() - 20)}x{max(1, w.winfo_screenheight() - 80)}+0+0"
             )
         self.maximize_btn.configure(text="Restore window")
+
+    def toggle_bench(self):
+        hidden = self.app.hide_bench = self.hide_bench.get()
+        if hidden and self.node and self.node[0][1] is None:
+            self.node = None  # the selected bench card is no longer visible
+        self.status.set(
+            "Bench hidden. Use Move / swap selected… to bench a player or bring one in."
+            if hidden
+            else "Drag onto a player to swap, or an open seat to move."
+        )
+        self.selection()
+        self.paint()
+
+    def toggle_empty_nights(self):
+        self.app.show_empty_nights = self.show_empty_nights.get()
+        if self.node and self.node[0][0] not in self.shown_nights():
+            self.node = None  # the selected card is no longer visible
+        self.selection()
+        self.paint()
+
+    def shown_nights(self):
+        """Nights on the board: those with a scheduled raid, or all of them on request.
+
+        Goes by scheduled raids, not by seats, so a night stays while its raid is edited.
+        """
+        nights = self.editor.cfg["nights"]
+        if self.show_empty_nights.get():
+            return dict(nights)
+        used = {n for n, _ in self.editor.active}
+        return {n: name for n, name in nights.items() if n in used}
 
     def set_zoom(self, percent):
         """Scale the entire roster board, leaving the surrounding controls fixed."""
@@ -399,7 +447,9 @@ class VisualRosterEditorDialog(RosterEditorDialog):
         self.cards[node] = shape
         c.create_oval(x + 7, y + 7, x + 36, y + 36, fill=color, outline="")
         draw_role_icon(c, x + 21.5, y + 21.5, role_icon_kind(p, role), unknown_font=self.names)
-        name = "! " + p.char if self.editor.is_unsigned(pid, party) else p.char
+        name = "RL · " + p.char if p.raid_lead else p.char
+        if self.editor.is_unsigned(pid, party):
+            name = "! " + name
         self.text(x + 43, y + 4, self.fit(name, self.names, CW - 49), font=self.names)
         if role is None:
             available, locked = self.editor.bench_eligibility(pid, party[0])
@@ -428,7 +478,10 @@ class VisualRosterEditorDialog(RosterEditorDialog):
         # zooming in wraps their categories without widening the visible bench.
         bench_width = max(RAID_W, int(c.winfo_width() / scale) - 24)
         max_x = bench_width + 24
-        for n, night in ed.cfg["nights"].items():
+        nights = self.shown_nights()
+        if not nights:
+            self.text(12, y, "No night has a scheduled raid.", font=self.names)
+        for n, night in nights.items():
             active = [rid for rid in ed.instances if (n, rid) in ed.active]
             width = max(bench_width, len(active) * (RAID_W + RAID_GAP) - RAID_GAP)
             self.text(12, y, night, font=self.night_font)
@@ -436,15 +489,17 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             row_height = 0
             for i, rid in enumerate(active):
                 rc = ed.instances[rid]
+                later = raid_types.nights_of(ed.cfg, n, rc["raid_type"])[1:]
+                name = rc["name"] + "".join(
+                    f" + {raid_types.night_name(ed.cfg, k)[:3]}" for k in later
+                )
                 parties = sorted(p for p in ed.layout if p[:2] == (n, rid))
                 x = 12 + i * (RAID_W + RAID_GAP)
                 h = 45 + ((len(parties) + 1) // 2) * (GROUP_H + 8) + 4
                 row_height = max(row_height, h)
                 rounded(c, x, y, x + RAID_W, y + h, r=12, fill=RAID, outline=BORDER)
                 count = sum(len(ed.layout[p]) for p in parties)
-                self.text(
-                    x + 11, y + 9, self.fit(rc["name"], self.names, RAID_W - 85), font=self.names
-                )
+                self.text(x + 11, y + 9, self.fit(name, self.names, RAID_W - 85), font=self.names)
                 c.create_text(
                     x + RAID_W - 12,
                     y + 9,
@@ -464,7 +519,10 @@ class VisualRosterEditorDialog(RosterEditorDialog):
                         pid, role = rows[k] if k < len(rows) else (None, None)
                         self.card(gx + 10, gy + 31 + k * (CH + GAP), party, pid, role)
             y += row_height + 12
-            y = self.paint_bench(n, y, width=bench_width)
+            if self.hide_bench.get():
+                y += 12
+            else:
+                y = self.paint_bench(n, y, width=bench_width)
             max_x = max(max_x, width + 24)
         self.scale_items(c.find_all())
         # Hit targets are stored in the same canvas coordinates as the
@@ -592,6 +650,7 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             "\n".join(ed.current["warnings"]) or "No role shortages or raids that are not full.",
         )
         self.warning.configure(state="disabled")
+        self.moves.show(ed.log)
         self.undo_btn.configure(state="normal" if ed.history else "disabled")
         self.apply_btn.configure(state="normal" if ed.layout != ed.original_layout else "disabled")
 
@@ -707,5 +766,5 @@ class VisualRosterEditorDialog(RosterEditorDialog):
             self.refresh()
             return
         self.node = (target[0], source[1])
-        self.status.set("Draft updated. Review the score and warnings before applying.")
+        self.status.set(moved_text(self.editor.dropped))
         self.refresh()

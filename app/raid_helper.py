@@ -5,10 +5,13 @@ Fetches events from https://raid-helper.xyz/api/v4/events/<id> (or reads a saved
 JSON file) and converts them into normalized player signup rows for the solver.
 
 How events are interpreted
-  * raid size  : read from the event title ("... 20 Man" -> raid "20")
-  * raid night : the weekday the event STARTS on, matched against config["night_weekdays"]
-                 (Tuesday -> n1, Sunday -> n2). An event that runs into a second night is
-                 still one event on its start day. If night_weekdays isn't set, events are
+  * raid       : its size ("... 20 Man" -> raid "20") or name in the event title, else in
+                 the description, else in the channel name
+  * Onyxia     : "Onyxia" or "Ony" there, whatever size is mentioned with it
+  * raid night : the weekday the event STARTS on; any day will do (Tuesday -> n1, Sunday
+                 -> n2, the others in between). An event takes one night unless its title
+                 names two days or says "two nights"; then the later night is busy as
+                 well. If night_weekdays isn't set, events are
                  ranked by date instead. Override per event in
                  config["raid_helper"]["overrides"] if the detection is wrong.
   * identity   : Discord userId, so the same person on several sheets is one player
@@ -34,7 +37,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from raid_leads import leaders_of
 from raid_signup_profiles import expected_role_change, normalize_hunter_profiles
+from raid_types import ONYXIA, base_name, core_types, night_keys, night_name
 
 API_URL = "https://raid-helper.xyz/api/v4/events/"
 
@@ -147,17 +152,108 @@ def load_event(ref, retries=3):
 # --------------------------------------------------------------------------
 # Interpreting events
 # --------------------------------------------------------------------------
+class UnknownRaidError(RaidHelperError):
+    """Some events don't say which raid they are for; `events` describes them."""
+
+    def __init__(self, events):
+        self.events = events
+        titles = ", ".join(f"'{e['title'] or e['id']}'" for e in events)
+        super().__init__(
+            f"Can't tell which raid {titles} is for. Put the raid's name or its size, such as "
+            f"'20 Man', in the event's title or description on Raid-Helper."
+        )
+
+
+SIZE_WORDS = r"(?:man|mans|player|players)"
+
+
+def named_raid(text, raids):
+    """The one raid whose name appears in the text, or None."""
+    core = [
+        t
+        for t in core_types(raids)
+        if re.search(rf"\b{re.escape(base_name(raids[t]).split()[0])}", text, re.I)
+    ]
+    if len(core) == 1:
+        return core[0]
+    # "Hyjal, Onyxia after" is a Hyjal event, so Onyxia only counts without the others.
+    if not core and ONYXIA in raids and re.search(r"\bony(xia)?\b", text, re.I):
+        return ONYXIA
+    return None
+
+
+def sized_raid(text, raids, words=SIZE_WORDS):
+    """The one raid whose size ("20 Man") appears in the text, or None."""
+    found = {n for n in re.findall(rf"\b(\d+)[\s-]*{words}\b", text, re.I) if n in raids}
+    return found.pop() if len(found) == 1 else None
+
+
+def find_raid(event, raids):
+    """(raid type, where it was found), looking at the title, then the event's details."""
+    for field, where in (
+        ("title", "title"),
+        ("displayTitle", "title"),
+        ("description", "description"),
+        ("channelName", "channel name"),
+    ):
+        text = str(event.get(field) or "").replace("_", " ")
+        name = named_raid(text, raids)
+        # Onyxia splits have other sizes. A description may mention any group size in
+        # passing, so there the raid's name says more than a number.
+        if name == ONYXIA or (name and field == "description"):
+            return name, where
+        # Channels are often called "tues-20s".
+        words = r"(?:s|m|man|mans)" if field == "channelName" else SIZE_WORDS
+        raid = sized_raid(text, raids, words) or name
+        if raid:
+            return raid, where
+    return None, ""
+
+
 def raid_of(event, raids, override=None):
     if override and override.get("raid"):
         return str(override["raid"])
-    title = event.get("title") or event.get("displayTitle") or ""
-    m = re.search(r"(\d+)\s*[- ]?\s*(?:man|mans|player|players)\b", title, re.I)
-    if m and m.group(1) in raids:
-        return m.group(1)
-    raise RaidHelperError(
-        f"Can't tell which raid '{title}' is for (expected e.g. '20 Man' in the title). "
-        f"Set raid_helper.overrides.{event.get('id')}.raid in config.json"
-    )
+    raid, _ = find_raid(event, raids)
+    if raid:
+        return raid
+    raise UnknownRaidError([describe_event(event)])
+
+
+def describe_event(event, day=None):
+    """What an officer needs to see to recognize the event."""
+    return {
+        "id": str(event.get("id")),
+        "title": str(event.get("title") or event.get("displayTitle") or ""),
+        "description": str(event.get("description") or "").strip()[:300],
+        "channel": str(event.get("channelName") or ""),
+        "date": day.isoformat() if day else "",
+    }
+
+
+DAY_NAMES = (  # Monday first, as in date.weekday()
+    r"mon(?:day)?",
+    r"tue(?:s(?:day)?)?",
+    r"wed(?:s|nesday)?",
+    r"thu(?:r|rs|rsday)?",
+    r"fri(?:day)?",
+    r"sat(?:urday)?",
+    r"sun(?:day)?",
+)
+TWO_NIGHTS = re.compile(r"\b(?:2|two)[\s-]*(?:nights?|days?)\b", re.I)
+
+
+def later_nights(title, day):
+    """(days after the start on which the raid goes on, whether the title fits the date).
+
+    A raid takes one night unless its title names two days ("Tue/Wed") or says so.
+    """
+    text = title.replace("_", " ")
+    named = {i for i, name in enumerate(DAY_NAMES) if re.search(rf"\b{name}\b", text, re.I)}
+    if len(named) >= 2:
+        if day.weekday() in named:
+            return sorted((i - day.weekday()) % 7 for i in named if i != day.weekday()), True
+        return [1], False
+    return ([1] if TWO_NIGHTS.search(text) else []), True
 
 
 def date_of(event, event_timezone="America/New_York", warnings=None):
@@ -197,6 +293,14 @@ def date_of(event, event_timezone="America/New_York", warnings=None):
     raise RaidHelperError(f"Event {event.get('id')} has no valid startTime or date (DD-MM-YYYY)")
 
 
+def start_of(event):
+    """The event's start as Unix seconds, or None when only a date is known."""
+    try:
+        return int(event.get("startTime"))
+    except (TypeError, ValueError):
+        return None
+
+
 def lockout_week_start(day):
     """WoW weekly reset: Tuesday through the following Monday, local event dates."""
     return day - timedelta(days=(day.weekday() - 1) % 7)
@@ -226,21 +330,27 @@ def events_to_rows(
     spec_map = dict(SPEC_TO_CLASS)
     for k, v in (spec_overrides or {}).items():
         spec_map[k.lower()] = (v[0], v[1]) if isinstance(v, list) else (v, k.lower())
-    night_keys, raids = list(cfg["nights"]), cfg["raids"]
+    all_nights, raids = list(cfg["nights"]), cfg["raids"]
 
     # which raid / night is each event?
-    info, warnings = [], []
+    info, warnings, unknown = [], [], []
     event_timezone = cfg.get("raid_helper", {}).get("event_timezone", "America/New_York")
     for ev in events:
         ov = overrides.get(str(ev.get("id")), {})
+        if not ov.get("raid") and not find_raid(ev, raids)[0]:
+            unknown.append(describe_event(ev, date_of(ev, event_timezone, warnings)))
+            continue
         info.append(
             {
                 "ev": ev,
                 "raid": raid_of(ev, raids, ov),
+                "found_in": "" if ov.get("raid") else find_raid(ev, raids)[1],
                 "date": date_of(ev, event_timezone, warnings),
                 "night": ov.get("night"),
             }
         )
+    if unknown:
+        raise UnknownRaidError(unknown)
     weeks = {lockout_week_start(i["date"]) for i in info}
     if len(weeks) > 1:
         ranges = ", ".join(
@@ -253,35 +363,50 @@ def events_to_rows(
         )
     weekdays = {str(w).lower(): k for k, w in (cfg.get("night_weekdays") or {}).items()}
     if weekdays:
+        by_day = {name.lower(): key for key, name in night_keys(cfg).items()}
+        week_nights = list(by_day.values())
         for i in info:
             if not i["night"]:
-                day = i["date"].strftime("%A").lower()
-                if day not in weekdays:
-                    raise RaidHelperError(
-                        f"'{i['ev'].get('title')}' starts on {i['date']:%A %d-%m-%Y}, which isn't one of the "
-                        f"raid days in config night_weekdays ({', '.join(weekdays)}). "
-                        f"Set raid_helper.overrides.{i['ev'].get('id')}.night to force it."
-                    )
-                i["night"] = weekdays[day]
+                i["night"] = by_day[i["date"].strftime("%A").lower()]
+            title = str(i["ev"].get("title") or i["ev"].get("displayTitle") or "")
+            offsets, fits = later_nights(title, i["date"])
+            if not fits:
+                warnings.append(
+                    f"'{title}' starts on {i['date']:%A}, which is not one of the days in its "
+                    "title. It counts as two nights in a row from that day."
+                )
+            first = week_nights.index(i["night"]) if i["night"] in week_nights else 7
+            # A night after the weekly reset cannot overlap with this week's raids.
+            i["later"] = {week_nights[first + days]: days for days in offsets if first + days < 7}
+        all_nights = sorted({*all_nights, *(i["night"] for i in info)})
     else:
         dates = sorted({i["date"] for i in info if not i["night"]})
-        if len(dates) > len(night_keys):
+        if len(dates) > len(all_nights):
             raise RaidHelperError(
-                f"Events fall on {len(dates)} different dates but config has {len(night_keys)} nights: "
+                f"Events fall on {len(dates)} different dates but config has {len(all_nights)} nights: "
                 + ", ".join(str(d) for d in dates)
             )
         for i in info:
             if not i["night"]:
-                i["night"] = night_keys[dates.index(i["date"])]
+                i["night"] = all_nights[dates.index(i["date"])]
     seen = {}
     for i in info:
         key = (i["night"], i["raid"])
         if key in seen:
             raise RaidHelperError(
-                f"Two events map to {cfg['nights'][i['night']]} / {raids[i['raid']]['name']}: "
-                f"'{seen[key]}' and '{i['ev'].get('title')}'. Use overrides in config.json."
+                f"Two events map to {night_name(cfg, i['night'])} / {raids[i['raid']]['name']}: "
+                f"'{seen[key]}' and '{i['ev'].get('title')}'. Only one of each raid can run per night."
             )
         seen[key] = i["ev"].get("title")
+    signed_up = {
+        (str(su["userId"]), str(su.get("name") or ""))
+        for i in info
+        for su in i["ev"].get("signUps", [])
+        if su.get("userId")
+    }
+    known = dict(sorted(signed_up))
+    for i in info:
+        i["leaders"] = leaders_of(i["ev"], signed_up)
     if event_sources is not None:
         # Reuse exactly the same mapping as the signup importer, never URL order.
         for i in info:
@@ -289,9 +414,13 @@ def events_to_rows(
             event_sources[f"{i['night']}_{i['raid']}"] = {
                 "event_id": str(ev.get("id") or ""),
                 "channel_id": str(ev.get("channelId") or ""),
+                "channel_name": str(ev.get("channelName") or "").strip().lstrip("#"),
                 "server_id": str(ev.get("serverId") or ev.get("guildId") or ""),
                 "title": str(ev.get("title") or ev.get("displayTitle") or ""),
                 "date": i["date"].isoformat(),
+                **({"start": start_of(ev)} if start_of(ev) is not None else {}),
+                **({"later_nights": i["later"]} if i.get("later") else {}),
+                **({"leaders": i["leaders"]} if i["leaders"] else {}),
             }
 
     people, summary = {}, []
@@ -353,13 +482,20 @@ def events_to_rows(
             )
             counts[status if status in ("tentative", "bench") else "signed"] += 1
         summary.append(
-            f"  {ev.get('title')!r} -> {cfg['nights'][n]} ({i['date']:%a %d-%m-%Y}), {raids[r]['name']}: "
+            f"  {ev.get('title')!r} -> {'/'.join(night_name(cfg, k) for k in (n, *i.get('later', {})))} "
+            f"({i['date']:%a %d-%m-%Y}), {raids[r]['name']}: "
             f"{counts['signed']} signed, {counts['tentative']} tentative, {counts['bench']} bench, "
             f"{counts['absent']} absent"
             + (f", {counts['skipped']} skipped" if counts["skipped"] else "")
+            + (f"; raid found in the {i['found_in']}" if i["found_in"] not in ("", "title") else "")
+            + "".join(
+                f"; {known.get(p['id'], 'someone not signed up')} "
+                + ("posted it" if p["why"] == "posted" else "is named as a leader")
+                for p in i["leaders"]
+            )
         )
 
-    event_keys = {f"{n}_{r}": (n, r) for n in night_keys for r in raids}
+    event_keys = {f"{n}_{r}": (n, r) for n in all_nights for r in raids}
     cols = list(event_keys)
     rows = []
     for uid, w in people.items():
@@ -370,7 +506,7 @@ def events_to_rows(
                 n, r = event_keys[col]
                 cls, spec, role = profile
                 warnings.append(
-                    f"{w['name']}: signed up as {cls}/{spec}/{role} on {cfg['nights'][n]} "
+                    f"{w['name']}: signed up as {cls}/{spec}/{role} on {night_name(cfg, n)} "
                     f"{raids[r]['name']} but as {'/'.join(first)} elsewhere "
                     "- retaining this event-specific signup"
                 )

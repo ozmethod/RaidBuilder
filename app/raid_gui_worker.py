@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import traceback
 from collections import Counter
@@ -13,15 +14,29 @@ from copy import deepcopy
 from pathlib import Path
 
 from raid_paths import config_file
+from raid_types import (
+    ANY_NIGHT,
+    base_name,
+    both_possible,
+    core_types,
+    for_events,
+    is_separate,
+    offered,
+    slot_label,
+)
 
 AVAILABILITY = {"n1_10", "n1_20", "n2_10", "n2_20"}
+SIGNUP_COLUMN = re.compile(r"(n\d[a-z]?)_(10|20|40)")
 
 
 def emit(kind, **data):
     print(json.dumps({"kind": kind, **data}, ensure_ascii=True), flush=True)
 
 
-def validate_recruits(recruits, rows):
+def validate_recruits(recruits, rows, event_sources=()):
+    """Signup rows with the PUGs added. "any_20" is Hyjal Summit on every day it runs."""
+    columns = {k for k in {*AVAILABILITY, *event_sources} if SIGNUP_COLUMN.fullmatch(k)}
+    anywhere = {f"{ANY_NIGHT}_{t}" for t in ("10", "20", "40")}
     seen_names = {str(r.get("character", "")).strip().casefold() for r in rows}
     seen_ids = {str(r.get("player", "")).strip().casefold() for r in rows}
     for i, rec in enumerate(recruits):
@@ -32,8 +47,12 @@ def validate_recruits(recruits, rows):
             )
         seen_names.add(name.casefold())
         avail = set(rec["availability"])
-        if not avail or not avail <= AVAILABILITY:
+        if not avail or not all(SIGNUP_COLUMN.fullmatch(a) or a in anywhere for a in avail):
             raise ValueError(f"Select at least one valid raid for {name}.")
+        for wildcard in avail & anywhere:
+            raid_type = wildcard.rsplit("_", 1)[1]
+            avail |= {k for k in columns if k.endswith(f"_{raid_type}")}
+        avail -= anywhere
         uid = f"gui-extra-{i + 1}"
         while uid.casefold() in seen_ids:
             uid += "-extra"
@@ -45,7 +64,7 @@ def validate_recruits(recruits, rows):
             "spec": rec["spec"],
             "role": rec["role"],
         }
-        row.update({key: "yes" if key in avail else "" for key in AVAILABILITY})
+        row.update({key: "yes" if key in avail else "" for key in columns | avail})
         row["hypothetical"] = "yes"
         rows.append(row)
     return rows
@@ -72,11 +91,12 @@ def serialize_result(
             offspec=role != p.role,
             dps_style=p.dps_style(role),
             signup_status=p.signup_state(n, t) or "unsigned",
+            raid_lead=p.raid_lead,
         )
 
     rosters = []
     drafts = rb.incomplete_rosters(players, result, cfg)
-    for n, night_name in night_names.items():
+    for n in night_names:
         for rid, rc in instances.items():
             slot = (n, rid)
             if rc["run"] > 1 and slot not in result["active_raids"] and slot not in drafts:
@@ -85,7 +105,7 @@ def serialize_result(
                 d = drafts[slot]
                 rosters.append(
                     dict(
-                        night=night_name,
+                        night=slot_label(cfg, n, rc["raid_type"]),
                         night_key=n,
                         raid_type=rc["raid_type"],
                         run=rc["run"],
@@ -106,9 +126,11 @@ def serialize_result(
                 continue
             members = result["slots"].get(slot, [])
             if slot in result["cancelled"]:
+                if not offered(cfg, n, rc["raid_type"], players):
+                    continue
                 rosters.append(
                     dict(
-                        night=night_name,
+                        night=slot_label(cfg, n, rc["raid_type"]),
                         night_key=n,
                         raid_type=rc["raid_type"],
                         run=rc["run"],
@@ -123,7 +145,7 @@ def serialize_result(
                 )
                 continue
             for p, role in members:
-                assigned[p.idx][n] = dict(
+                assigned[p.idx][n, rc["raid_type"]] = dict(
                     raid=rc["short_name"],
                     raid_type=rc["raid_type"],
                     **member(p, role, n, rc["raid_type"]),
@@ -168,7 +190,7 @@ def serialize_result(
             roles = Counter(r for _, r in members)
             rosters.append(
                 dict(
-                    night=night_name,
+                    night=slot_label(cfg, n, rc["raid_type"]),
                     night_key=n,
                     raid_type=rc["raid_type"],
                     run=rc["run"],
@@ -194,9 +216,10 @@ def serialize_result(
         a = assigned[p.idx]
         cells = {}
         for n in night_names:
-            if n in a:
-                m = a[n]
-                cells[n] = (
+            tonight = [m for (nn, _), m in sorted(a.items()) if nn == n]
+            texts = []
+            for m in tonight:
+                texts.append(
                     f"{m['raid']} — {m['role'].title()} ({m['spec']})"
                     + (" *" if m["offspec"] else "")
                     + (
@@ -207,20 +230,35 @@ def serialize_result(
                         else ""
                     )
                 )
+            if texts:
+                waiting = rb.benched_types(p, n, list(a), cfg)
+                if waiting:
+                    texts.append(
+                        "Bench for " + ", ".join(base_name(cfg["raids"][t]) for t in waiting)
+                    )
+                cells[n] = "; ".join(texts)
             elif p.status[n] == "available":
                 cells[n] = "Bench"
             elif p.status[n] in ("absent_marked", "absent_inferred"):
                 cells[n] = "Unavailable"
             else:
                 cells[n] = "No signup"
-        possible = any(n1 != n2 and r1 != r2 for n1, r1 in p.avail for n2, r2 in p.avail)
-        both = len({m["raid_type"] for m in a.values()}) == 2
+        signed = rb.core_signups(p)
+        possible = both_possible(cfg, signed)
+        got = core_types({t for _, t in a})
+        both = len(got) == 2
         people.append(
             dict(
                 name=p.char,
                 player_id=p.name,
-                eligible=bool(p.avail),
-                placed=bool(a),
+                eligible=bool(signed),
+                placed=bool(got),
+                # Raids tracked on their own: {raid type: is the player in it?}
+                separate={
+                    t: any(tt == t for _, tt in a)
+                    for t in cfg["raids"]
+                    if is_separate(t) and any(tt == t for _, tt in {*p.avail, *a})
+                },
                 both=both,
                 both_possible=possible,
                 nights=cells,
@@ -251,6 +289,7 @@ def serialize_result(
         players=people,
         night_names=night_names,
         raid_rules=cfg["raids"],
+        clashes=cfg.get("clashes", []),
         scoring_context={
             "weights": cfg["weights"],
             "relationships": cfg.get("relationships", {}),
@@ -312,9 +351,10 @@ def load_signup_rows(request):
 def load_wcl_signups(request):
     from player_profiles import SOURCE
 
-    rows, lines, warnings, _event_sources = load_signup_rows(request)
+    rows, lines, warnings, event_sources = load_signup_rows(request)
     return dict(
         planning_rows=rows,
+        event_sources=event_sources,
         profile_source=SOURCE,
         summary=lines,
         warnings=warnings,
@@ -328,17 +368,24 @@ def prepare(request):
     cfg = request["config"]
     data = json.loads(config_file("buffs.json").read_text(encoding="utf-8"))
     rows, lines, warnings, event_sources = load_signup_rows(request)
-    rows = validate_recruits(request.get("recruits", []), rows)
+    rows = validate_recruits(request.get("recruits", []), rows, event_sources)
+    cfg = for_events(cfg, event_sources)
     from player_profiles import (
         SOURCE,
-        restrict_low_priority,
+        restrict_flagged,
         restrict_overrides,
         restrict_relationships,
     )
 
     source = SOURCE
     overrides = restrict_overrides(rows, source, request.get("saved_offspecs", {}))
-    low_priority = restrict_low_priority(rows, source, request.get("low_priority_ids", []))
+    low_priority = restrict_flagged(rows, source, request.get("low_priority_ids", []))
+    from raid_leads import detected
+
+    # Whoever posted a signup or is named in it leads, unless an officer said otherwise.
+    leads = {*request.get("raid_lead_ids", []), *detected(event_sources)}
+    leads -= set(request.get("not_raid_lead_ids", []))
+    raid_leads = restrict_flagged(rows, source, leads)
     import raid_parse as parse
 
     records = (
@@ -358,6 +405,7 @@ def prepare(request):
         allow_cross_role=request.get("cross_role", cfg.get("allow_cross_role", True)),
         saved_offspecs=overrides,
         low_priority_ids=low_priority,
+        raid_lead_ids=raid_leads,
         parse_records=records,
         rotation_credits=rotation,
     )
@@ -369,6 +417,7 @@ def prepare(request):
         else []
     )
     return dict(
+        cfg=cfg,
         data=data,
         rows=rows,
         lines=lines,
@@ -377,6 +426,8 @@ def prepare(request):
         source=source,
         overrides=overrides,
         low_priority=low_priority,
+        raid_leads=raid_leads,
+        leads_in_use=bool(leads),
         records=records,
         rotation=rotation,
         players=players,
@@ -400,6 +451,8 @@ def load_team_signups(request):
         planning_relationships=ctx["pairs"],
         planning_offspecs=ctx["overrides"],
         planning_low_priority_ids=ctx["low_priority"],
+        planning_raid_lead_ids=ctx["raid_leads"],
+        raid_leads_in_use=ctx["leads_in_use"],
         planning_parse_records=ctx["records"],
         planning_rotation_credits=ctx["rotation"],
         profile_source=ctx["source"],
@@ -409,8 +462,8 @@ def load_team_signups(request):
 def run(request):
     import raid_builder as rb
 
-    cfg = request["config"]
     ctx = prepare(request)
+    cfg = ctx["cfg"]
     data, rows, lines, warnings = ctx["data"], ctx["rows"], ctx["lines"], ctx["warnings"]
     b, gb = data["buffs"], data.get("group_buffs", [])
     event_sources, source, overrides = ctx["event_sources"], ctx["source"], ctx["overrides"]
@@ -447,6 +500,8 @@ def run(request):
     output["planning_relationships"] = pairs
     output["planning_offspecs"] = overrides
     output["planning_low_priority_ids"] = low_priority
+    output["planning_raid_lead_ids"] = ctx["raid_leads"]
+    output["raid_leads_in_use"] = ctx["leads_in_use"]
     output["planning_parse_records"] = records
     output["planning_rotation_credits"] = rotation
     output["profile_source"] = source
@@ -504,7 +559,7 @@ def main():
             import raid_builder as rb
             from raid_recruitment import calculate
 
-            cfg = request["config"]
+            cfg = for_events(request["config"], request.get("event_sources", {}))
             players = rb.players_from_rows(
                 request["planning_rows"],
                 cfg["nights"],
@@ -513,7 +568,8 @@ def main():
                 saved_offspecs=request.get("planning_offspecs", {}),
                 low_priority_ids=request.get("planning_low_priority_ids", []),
             )
-            emit("recruitment", data=calculate(players, cfg, request["rosters"], emit))
+            plan = calculate(players, cfg, request["rosters"], emit, request.get("raid_type"))
+            emit("recruitment", data=plan)
         elif request.get("operation") == "load_team_signups":
             emit("team_signups", data=load_team_signups(request))
         elif request.get("operation") == "load_wcl_signups":
@@ -522,6 +578,9 @@ def main():
             result = run(request)
             emit("result", data=result)
     except Exception as e:
+        if hasattr(e, "events"):  # UnknownRaidError: the app asks, then runs this again
+            emit("choose_raid", events=e.events)
+            return 0
         # Include worker errors in the GUI, not as raw console tracebacks.
         emit("error", message=str(e) or type(e).__name__, detail=traceback.format_exc())
         return 1

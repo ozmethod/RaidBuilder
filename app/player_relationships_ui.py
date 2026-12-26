@@ -22,7 +22,7 @@ class RelationshipsDialog:
         wrap_label(
             ttk.Label(
                 f,
-                text="Prefer friends in the same raid, or separate players who prefer not to raid together. Preferences apply to Discord IDs, not characters. They never override signup eligibility or lockouts.",
+                text="Prefer friends in the same raid, or separate players who prefer not to raid together. Which party they are in does not matter. Preferences apply to Discord IDs, not characters. They never override signup eligibility or lockouts.",
             ),
             700,
         ).pack(fill="x", pady=(4, 8))

@@ -36,10 +36,11 @@ import threading
 import time
 from collections import Counter, defaultdict
 from copy import copy
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import combinations
 
 import raid_parse as parse
+import raid_types
 import raid_viability as viability
 from ortools.sat.python import cp_model
 from raid_attendance import rotation_awards, rotation_weights
@@ -71,7 +72,12 @@ DPS_OFFSPECS = {
 # --------------------------------------------------------------------------
 # Loading and interpreting signups
 # --------------------------------------------------------------------------
+RAID_LEAD_WEIGHT = 5000
+
+
 class Player:
+    any_role = False  # the roster editor may seat someone in any role of their class
+
     def __init__(
         self,
         idx,
@@ -81,6 +87,7 @@ class Player:
         allow_cross_role=False,
         confirmed_offspecs=None,
         low_priority=False,
+        raid_lead=False,
         parse_records=None,
         rotation_credits=None,
     ):
@@ -97,6 +104,7 @@ class Player:
         self.allow_cross_role = allow_cross_role
         self.confirmed_offspecs = confirmed_offspecs or {}
         self.low_priority = low_priority
+        self.raid_lead = raid_lead
         self.parse_records = parse_records or []
         self.rotation_credits = rotation_credits or {}
 
@@ -166,9 +174,18 @@ class Player:
         """One per-person participation bonus, waived for low-priority profiles."""
         return 0 if self.low_priority else weights["everyone_placed"]
 
-    def both_participation_bonus(self, weights):
-        """The regular two-raid completion bonus."""
-        return 0 if self.low_priority else weights["both_raids"]
+    def earns_first_raid(self, night, raid_type):
+        """Whether a seat in this raid counts for that bonus: not on a tentative signup."""
+        return self.signup_state(night, raid_type) != "tentative"
+
+    def both_participation_bonus(self, cfg):
+        """The two-raid bonus: only for someone bench rotation says missed it last time.
+
+        Without rotation there is no history to go by, so nobody gets it.
+        """
+        missed = self.effective_rotation_credits.get("both")
+        used = cfg.get("bench_rotation_enabled", True)
+        return cfg["weights"]["both_raids"] if missed and used else 0
 
     @property
     def effective_rotation_credits(self):
@@ -232,6 +249,12 @@ class Player:
                 return "feral"
             if self.cls in DPS_OFFSPECS:
                 return DPS_OFFSPECS[self.cls]
+        if self.any_role:
+            from player_profiles import SPEC_OPTIONS
+
+            specs = SPEC_OPTIONS.get(role, {}).get(self.cls)
+            if specs:
+                return specs[0]
         raise ValueError(
             f"No offspec mapping for {self.char}: {self.cls}/{self.spec} ({self.role} -> {role})"
         )
@@ -273,11 +296,13 @@ def players_from_rows(
     allow_cross_role=False,
     saved_offspecs=None,
     low_priority_ids=(),
+    raid_lead_ids=(),
     parse_records=None,
     rotation_credits=None,
 ):
     players, seen = [], set()
     low_priority_ids = set(low_priority_ids or ())
+    raid_lead_ids = set(raid_lead_ids or ())
     for i, row in enumerate(rows):
         row = {k.strip().lower(): (v or "") for k, v in row.items() if k}
         p = Player(
@@ -288,6 +313,7 @@ def players_from_rows(
             allow_cross_role=allow_cross_role,
             confirmed_offspecs=(saved_offspecs or {}).get(row["player"].strip().casefold(), {}),
             low_priority=row["player"].strip().casefold() in low_priority_ids,
+            raid_lead=row["player"].strip().casefold() in raid_lead_ids,
             parse_records=(parse_records or {}).get(row["player"].strip().casefold(), []),
             rotation_credits=(rotation_credits or {}).get(row["player"].strip().casefold(), {}),
         )
@@ -518,6 +544,35 @@ def dps_balance_penalty(model, entries, capacity, name, weight):
     return -weight * excess
 
 
+PARTY_GROUPING_WEIGHT = 20
+
+
+def party_side(player, role):
+    """'front' for tanks and melee, 'back' for healers and ranged, None if unknown."""
+    if role in ("tank", "healer"):
+        return "front" if role == "tank" else "back"
+    return {"melee": "front", "ranged": "back"}.get(player.dps_style(role))
+
+
+def out_of_place(members):
+    """How many of a party's members stand on the other side from most of it."""
+    sides = Counter(party_side(p, role) for p, role in members)
+    return min(sides["front"], sides["back"])
+
+
+def party_grouping_penalty(model, entries, capacity, name, weight):
+    """CP-SAT term for out_of_place()."""
+    if not weight:
+        return 0
+    sides = {
+        side: sum(v for p, role, v in entries if party_side(p, role) == side)
+        for side in ("front", "back")
+    }
+    odd = model.NewIntVar(0, capacity // 2, f"out_of_place_{name}")
+    model.AddMinEquality(odd, [sides["front"], sides["back"]])
+    return -weight * odd
+
+
 def role_class_diversity_penalty(model, entries, role, max_count, name, weight):
     """Penalize each pair of same-class players assigned to this raid role.
 
@@ -561,14 +616,15 @@ def dps_mix(members):
 
 
 def raid_instances(players, cfg):
-    """Expand 10-man raid types into enough potential rosters for signups.
+    """Expand repeatable raids (10-man, Onyxia splits) into enough rosters for signups.
 
     Keep original signup keys stable; instance keys are solver-internal.
     """
     instances, by_type = {}, {}
     for r, rc in cfg["raids"].items():
         limit = 1
-        if rc["size"] == 10:
+        several = raid_types.repeats(rc)
+        if several:
             count = max(
                 (sum((n, r) in p.avail for p in players) for n in cfg["nights"]),
                 default=0,
@@ -583,8 +639,8 @@ def raid_instances(players, cfg):
                 rc,
                 raid_type=r,
                 run=i,
-                name=rc["name"] + (f" - Raid {i}" if rc["size"] == 10 else ""),
-                short_name=rc["name"].split(" (")[0] + (f" #{i}" if rc["size"] == 10 else ""),
+                name=rc["name"] + (f" - Raid {i}" if several else ""),
+                short_name=raid_types.base_name(rc) + (f" #{i}" if several else ""),
             )
             by_type[r].append(key)
     return instances, by_type
@@ -707,6 +763,8 @@ def solve_once(
     profiles = {}
     for p in players:
         for n, raid_type in sorted(p.avail):
+            if raid_type not in by_type:
+                continue  # solved separately; see solve()
             signed = p.for_event(n, raid_type)
             for r in by_type[raid_type]:
                 profiles[(p.idx, n, r)] = signed
@@ -721,10 +779,11 @@ def solve_once(
     parse_mode = parse.settings(cfg)
     parse_terms = []
     normal_placed = []
-    # one raid per player per night
+    core = raid_types.core_types(by_type)
+    # one core raid per player per night; Onyxia only excludes a raid starting with it
     for p in players:
-        for n in nights:
-            vs = [v for (nn, r, role, v) in by_player[p.idx] if nn == n]
+        for group in raid_types.exclusive_slots(cfg, by_type):
+            vs = [v for n, r, role, v in by_player[p.idx] if (n, raids[r]["raid_type"]) in group]
             if vs:
                 m.Add(sum(vs) <= 1)
 
@@ -752,8 +811,8 @@ def solve_once(
                 conflicts = [
                     v
                     for nn, rr, _, v in by_player[p.idx]
-                    if (nn == n and raids[rr]["raid_type"] != r)
-                    or (nn != n and raids[rr]["raid_type"] == r)
+                    if (nn, raids[rr]["raid_type"]) != (n, r)
+                    and raid_types.excludes(cfg, n, r, nn, raids[rr]["raid_type"])
                 ]
                 available = m.NewBoolVar(f"free_{p.idx}_{n}_{r}")
                 if conflicts:
@@ -777,7 +836,9 @@ def solve_once(
             totals[(n, r)] = total
             active = m.NewBoolVar(f"active_{n}_{r}")
             raid_active[(n, r)] = active
-            m.Add(total == rc["size"] * active)  # a raid runs full or not at all
+            # A raid runs full (Onyxia: with at least its minimum) or not at all.
+            m.Add(total <= rc["size"] * active)
+            m.Add(total >= viability.minimum_size(rc) * active)
 
             raid_type, run = rc["raid_type"], rc["run"]
             if run > 1:
@@ -804,6 +865,13 @@ def solve_once(
                     m, entries, rc["size"], f"{n}_{r}", W.get("raid_dps_balance", 40)
                 )
             )
+            leads = [v for p, _, v in entries if p.raid_lead]
+            if leads:
+                # A reward for the first raid lead, not a penalty for having none: a raid
+                # without one must stay as worthwhile to run as before.
+                has_lead = m.NewBoolVar(f"lead_{n}_{r}")
+                m.Add(has_lead <= sum(leads))
+                obj.append(W.get("raid_lead", RAID_LEAD_WEIGHT) * has_lead)
             cnt = {
                 role: sum(v for _, rl, v in entries if rl == role)
                 for role in ("tank", "healer", "dps")
@@ -848,17 +916,30 @@ def solve_once(
     for p in players:
         if not by_player[p.idx]:
             continue
-        pl = m.NewBoolVar(f"placed_{p.idx}")
-        m.AddMaxEquality(pl, [v for *_, v in by_player[p.idx]])
-        obj.append(p.participation_bonus(W) * pl)
-        if not p.low_priority:
-            normal_placed.append(pl)
+        # "Got a raid" and "got both raids" are about the core raids only.
+        in_core, firm = [], []
+        for n, r, _, v in by_player[p.idx]:
+            t = raids[r]["raid_type"]
+            if not raid_types.is_separate(t):
+                in_core.append(v)
+                if p.earns_first_raid(n, t):
+                    firm.append(v)
+        if firm:
+            first = m.NewBoolVar(f"first_raid_{p.idx}")
+            m.AddMaxEquality(first, firm)
+            obj.append(p.participation_bonus(W) * first)
+        if in_core:
+            pl = m.NewBoolVar(f"placed_{p.idx}")
+            m.AddMaxEquality(pl, in_core)
+            if not p.low_priority:
+                normal_placed.append(pl)
         assignments_by_type = {
             r: [v for (n, rr, role, v) in by_player[p.idx] if raids[rr]["raid_type"] == r]
             for r in by_type
         }
+        core_assignments = {t: vs for t, vs in assignments_by_type.items() if t in core}
         obj.append(
-            both_raids_bonus(m, assignments_by_type, p.both_participation_bonus(W), str(p.idx))
+            both_raids_bonus(m, core_assignments, p.both_participation_bonus(cfg), str(p.idx))
         )
         for t, vs in assignments_by_type.items():
             key = f"bench_rotation_{t}"
@@ -869,7 +950,7 @@ def solve_once(
         obj.append(
             both_raids_bonus(
                 m,
-                assignments_by_type,
+                core_assignments,
                 combined * p.effective_rotation_credits.get("both", 0),
                 f"rotation_{p.idx}",
             )
@@ -909,18 +990,18 @@ def solve_once(
                     m.Add(sum(grp[g].values()) >= sum(grp[g + 1].values()))
                 grp_vars[(n, r)] = grp
                 for g in range(G):
-                    # A lighter preference within each five-player party;
-                    # party-specific buff synergies can still win out.
+                    # Tanks and melee together, healers and ranged together.
+                    # Strong party buffs can still win out.
                     party_entries = [
                         (profiles[(pidx, n, r)], role, v) for (pidx, role), v in grp[g].items()
                     ]
                     obj.append(
-                        dps_balance_penalty(
+                        party_grouping_penalty(
                             m,
                             party_entries,
                             gsize,
                             f"{n}_{r}_party{g}",
-                            W.get("party_dps_balance", 2),
+                            W.get("party_grouping", PARTY_GROUPING_WEIGHT),
                         )
                     )
                     term = party_buff_score_term(
@@ -955,7 +1036,8 @@ def solve_once(
                 )
             old_normal = {
                 p.idx
-                for members in parse_baseline["slots"].values()
+                for (_, r), members in parse_baseline["slots"].items()
+                if not raid_types.is_separate(raids[r]["raid_type"])
                 for p, _ in members
                 if not p.low_priority
             }
@@ -987,6 +1069,7 @@ def solve_once(
                     for b in buffs
                 )
                 m.Add(sum(raid_buff_terms[slot]) >= old_buff - budget)
+        protect_important_buffs(m, by_slot, baseline["slots"], buffs)
         old_signup_priority = sum(
             p.signup_bonus(n, raids[r]["raid_type"], W)
             for (n, r), members in baseline["slots"].items()
@@ -1141,6 +1224,41 @@ def finalize_party_buffs(result, gbuffs, weight, model_party_points):
         stats["reason"] = "optimality proven"
 
 
+IMPORTANT_BUFF_WEIGHT = 2
+
+
+def has_buff(members, buff):
+    return sum(provides(p, buff, role) for p, role in members) >= buff.get("needs_count", 1)
+
+
+def protect_important_buffs(model, by_slot, old_slots, buffs):
+    """A raid keeps its important buffs, unless a different raid gains one it lacked.
+
+    Each buff lost needs its own gain. Buffs of weight 1 are not important, but gaining
+    one does count.
+    """
+    lost, gained = {}, {}
+    for slot, members in old_slots.items():
+        if not members:
+            continue
+        lost[slot], gained[slot] = [], []
+        for i, buff in enumerate(buffs):
+            had = has_buff(members, buff)
+            if had and buff.get("weight", 1) < IMPORTANT_BUFF_WEIGHT:
+                continue
+            covered = model.NewBoolVar(f"keeps_{slot[0]}_{slot[1]}_{i}")
+            providers = [v for p, role, v in by_slot[slot] if provides(p, buff, role)]
+            model.Add(sum(providers) >= buff.get("needs_count", 1)).OnlyEnforceIf(covered)
+            if had:
+                lost[slot].append(1 - covered)
+            else:
+                gained[slot].append(covered)
+    all_gained = [v for terms in gained.values() for v in terms]
+    model.Add(sum(v for terms in lost.values() for v in terms) <= sum(all_gained))
+    for slot, terms in lost.items():
+        model.Add(sum(terms) <= sum(all_gained) - sum(gained[slot]))
+
+
 def relationship_summary(players, slots, pairs):
     names = {p.name.casefold(): p.char for p in players}
     memberships = [{p.name.casefold() for p, _ in members} for members in slots.values()]
@@ -1219,6 +1337,78 @@ def optimize_relationships(players, cfg, buffs, gbuffs, baseline, pairs):
 
 
 def solve(players, cfg, buffs, gbuffs, pairs=(), *, on_progress=None):
+    """Solve raids that affect each other together, and independent ones on their own.
+
+    Onyxia only shares a model with the core raids when it starts at the same time as
+    one of them. Otherwise the two cannot influence each other, and smaller searches
+    give better rosters in the same time.
+    """
+    groups = [
+        types
+        for types in raid_types.solve_together(cfg)
+        # Onyxia is only solved in weeks it has signups; the core raids always are.
+        if raid_types.core_types(types) or any(t in types for p in players for _, t in p.avail)
+    ]
+    mode = parse.settings(cfg)
+    if mode and mode["night"] == raid_types.ANY_NIGHT:
+        raise ValueError("The Parse Night raid is not among this week's events.")
+    parts = []
+    for types in groups or [list(cfg["raids"])]:
+        part = dict(cfg, raids={t: rc for t, rc in cfg["raids"].items() if t in types})
+        if mode and mode["raid_type"] not in types:
+            part["parse_night"] = {"enabled": False}
+        label = " and ".join(raid_types.base_name(rc) for rc in part["raids"].values())
+        progress = on_progress
+        if on_progress is not None and len(groups) > 1:
+            progress = partial(labelled_progress, on_progress, label)
+        result = solve_group(players, part, buffs, gbuffs, pairs, on_progress=progress)
+        if len(groups) > 1:
+            for stats in result["solver_passes"]:
+                stats["pass"] = f"{label}: {stats['pass']}"
+        parts.append(result)
+    if mode and not any("parse_summary" in part for part in parts):
+        raise ValueError("Nobody signed up for the Parse Night raid. Choose another target.")
+    return parts[0] if len(parts) == 1 else merge_results(parts, players, pairs)
+
+
+def labelled_progress(on_progress, label, *args, message="", **kwargs):
+    on_progress(*args, message=f"{label}: {message}", **kwargs)
+
+
+def merge_results(parts, players, pairs):
+    """One schedule from raids that were solved independently."""
+    merged = dict(parts[0])
+    for key in ("raid_instances", "slots", "short", "cancelled", "xvals", "groups", "group_buffs"):
+        merged[key] = defaultdict(list) if key == "slots" else {}
+        for part in parts:
+            merged[key].update(part[key])
+    merged["active_raids"] = set().union(*(part["active_raids"] for part in parts))
+    merged["optimal"] = all(part["optimal"] for part in parts)
+    merged["solver_passes"] = [stats for part in parts for stats in part["solver_passes"]]
+    totals = [part["solver_stats"] for part in parts]
+    merged["solver_stats"] = dict(
+        totals[0],
+        **{k: sum(s[k] for s in totals) for k in ("seconds", "score", "bound")},
+    )
+    for part in parts:
+        if "parse_summary" in part:
+            merged["parse_summary"] = part["parse_summary"]
+    if any("relationship_summary" in part for part in parts):
+        merged["relationship_summary"] = relationship_summary(players, merged["slots"], pairs)
+        changes = [
+            p["relationship_optimization"] for p in parts if "relationship_optimization" in p
+        ]
+        merged["relationship_optimization"] = dict(
+            {
+                k: sum(c[k] for c in changes)
+                for k in ("before", "after", "budget", "base_score", "final_score")
+            },
+            changed=any(c["changed"] for c in changes),
+        )
+    return merged
+
+
+def solve_group(players, cfg, buffs, gbuffs, pairs=(), *, on_progress=None):
     """Shared raid, party, and optional relationship passes for CLI and GUI.
 
     on_progress, if provided, receives keyword arguments stage and message.
@@ -1272,6 +1462,20 @@ STATUS_TEXT = {
 }
 
 
+def core_signups(p):
+    """(night, raid type) signups that count towards getting a raid; not Onyxia."""
+    return {(n, t) for n, t in p.avail if not raid_types.is_separate(t)}
+
+
+def benched_types(p, night, seats, cfg):
+    """Raids signed up for this night that the player's (night, raid type) seats still allow."""
+    return [
+        t
+        for t in cfg["raids"]
+        if (night, t) in p.avail and not any(raid_types.clash(cfg, night, t, *s) for s in seats)
+    ]
+
+
 def incomplete_rosters(players, result, cfg):
     """One uncommitted recruitment draft per event, from currently free signups."""
     assigned = defaultdict(list)
@@ -1287,12 +1491,13 @@ def incomplete_rosters(players, result, cfg):
             run = rc["run"]
             if run > 1:
                 previous = t if run == 2 else f"{t}__run{run - 1}"
-                if len(result["slots"].get((n, previous), [])) != rc["size"]:
+                if len(result["slots"].get((n, previous), [])) < viability.minimum_size(rc):
                     continue
             pool = [
                 p.for_event(n, t)
                 for p in players
-                if (n, t) in p.avail and not any(nn == n or tt == t for nn, tt in assigned[p.idx])
+                if (n, t) in p.avail
+                and not any(raid_types.excludes(cfg, n, t, nn, tt) for nn, tt in assigned[p.idx])
             ]
             if not pool:
                 continue
@@ -1314,17 +1519,19 @@ def incomplete_rosters(players, result, cfg):
                 free=len(pool),
                 shortages=shortages,
                 vacancies=vacancies,
-                seats_needed=rc["size"] - len(members),
+                seats_needed=max(
+                    sum(shortages.values()), viability.minimum_size(rc) - len(members)
+                ),
             )
     return drafts
 
 
 def report(players, result, cfg, buffs, gbuffs):
     nights, raids = cfg["nights"], result["raid_instances"]
-    assigned = defaultdict(dict)  # pidx -> night -> (raid, role, actual profile)
+    assigned = defaultdict(dict)  # pidx -> (night, raid type) -> (raid, role, actual profile)
     for (n, r), lst in result["slots"].items():
         for p, role in lst:
-            assigned[p.idx][n] = (r, role, p)
+            assigned[p.idx][n, raids[r]["raid_type"]] = (r, role, p)
 
     print("=" * 70)
     print("RAID GROUPS" + ("" if result["optimal"] else "  (best found; not proven optimal)"))
@@ -1349,7 +1556,7 @@ def report(players, result, cfg, buffs, gbuffs):
         print(f"\nPARSE NIGHT — {nights[mode['night']]} / {raids[mode['raid_type']]['name']}")
         print("  " + parse.describe(summary))
         print(
-            "  Missing or unmatched assigned specs use neutral 50; only this roster earns parse points."
+            f"  Missing or unmatched assigned specs count as a low {parse.UNKNOWN:.0f}; only this roster earns parse points."
         )
         print("  Parse values are saved WCL averages, not a guarantee of performance.")
     preferences = result.get("relationship_summary")
@@ -1397,6 +1604,8 @@ def report(players, result, cfg, buffs, gbuffs):
                     print("    EMPTY — flexible seat")
                 continue
             if (n, r) in cancelled:
+                if not raid_types.offered(cfg, n, rc["raid_type"], players):
+                    continue
                 print(f"\n### {nlabel} - {rc['name']}   [CANCELLED]")
                 print(
                     f"  {cancelled[(n, r)]} eligible signup(s) available after other assignments; {rc['size']} role-qualified players needed."
@@ -1487,17 +1696,22 @@ def report(players, result, cfg, buffs, gbuffs):
     for p in players:
         cells = []
         for n in nkeys:
-            if n in assigned[p.idx]:
-                r, role, signed = assigned[p.idx][n]
+            tonight = [(t, *seat) for (nn, t), seat in sorted(assigned[p.idx].items()) if nn == n]
+            texts = []
+            for t, r, role, signed in tonight:
                 flex = " offspec" if role != signed.role else ""
-                cells.append(
+                texts.append(
                     f"{raids[r]['short_name']} as {role} ({signed.spec_for_role(role).title()}{flex})"
-                    + (
-                        " [no signup — manual override]"
-                        if (n, raids[r]["raid_type"]) not in p.avail
-                        else ""
-                    )
+                    + (" [no signup — manual override]" if (n, t) not in p.avail else "")
                 )
+            waiting = benched_types(p, n, list(assigned[p.idx]), cfg)
+            if texts:
+                if waiting:
+                    texts.append(
+                        "bench for "
+                        + ", ".join(raid_types.base_name(cfg["raids"][t]) for t in waiting)
+                    )
+                cells.append(" + ".join(texts))
             elif p.status[n] == "available":
                 if all((n, r) in result.get("cancelled", {}) for nn, r in p.avail if nn == n):
                     cells.append("CANCELLED (signed up)")
@@ -1511,7 +1725,7 @@ def report(players, result, cfg, buffs, gbuffs):
             "varies" if len({profile[2] for profile in p.profiles.values()}) > 1 else p.role
         )
         print(f"{shown:<22}{signup_role:<8}" + "".join(f"{c:<48}" for c in cells))
-        if p.avail and not assigned[p.idx]:
+        if core_signups(p) and not any(not raid_types.is_separate(t) for _, t in assigned[p.idx]):
             unplaced.append(p)
         for w in p.warnings:
             print(f"   warning ({p.char}): {w}")
@@ -1522,31 +1736,35 @@ def report(players, result, cfg, buffs, gbuffs):
         print("NOT PLACED IN ANY RAID: " + ", ".join(p.char for p in unplaced))
     else:
         print("Everyone who signed up and was available is in at least one raid.")
+    for t in cfg["raids"]:
+        if raid_types.is_separate(t) and any(
+            raids[r]["raid_type"] == t for _, r in result["active_raids"]
+        ):
+            name = raid_types.base_name(cfg["raids"][t])
+            out = [
+                p.char
+                for p in players
+                if any(tt == t for _, tt in p.avail)
+                and not any(tt == t for _, tt in assigned[p.idx])
+            ]
+            print(
+                f"SIGNED UP FOR {name.upper()} BUT NOT IN IT: " + ", ".join(out)
+                if out
+                else f"Everyone who signed up for {name} is in it."
+            )
     if nothing:
         print("No usable signups (absent / blank): " + ", ".join(p.char for p in nothing))
-    both = [
-        p
-        for p in players
-        if len({raids[r]["raid_type"] for r, _, _ in assigned[p.idx].values()}) == 2
-    ]
-    want_both = [
-        p
-        for p in players
-        if len({r for (_, r) in p.avail}) == 2 and len({n for (n, _) in p.avail}) == 2
-    ]
+    both = [p for p in players if len(raid_types.core_types({t for _, t in assigned[p.idx]})) == 2]
+    want_both = [p for p in players if raid_types.both_possible(cfg, p.avail)]
     print(f"Players who got both raids: {len(both)} (of {len(want_both)} who could)")
     each_bonus = cfg["weights"]["both_raids"]
-    actual_bonus = sum(p.both_participation_bonus(cfg["weights"]) for p in both)
+    actual_bonus = sum(p.both_participation_bonus(cfg) for p in both)
     print(
-        f"Both-raid completion bonus: {actual_bonus} points ({each_bonus} per normal-priority player)"
+        f"Both-raid completion bonus: {actual_bonus} points ({each_bonus} per player who missed getting both last time)"
     )
     rotation_totals = Counter()
     for p in players:
-        got = {
-            raids[r]["raid_type"]
-            for n, (r, _, _) in assigned[p.idx].items()
-            if (n, raids[r]["raid_type"]) in p.avail
-        }
+        got = {t for n, t in assigned[p.idx] if (n, t) in p.avail}
         rotation_totals.update(p.rotation_points(rotation_weights(cfg), got, cfg["raids"]))
     if cfg.get("bench_rotation_enabled", True):
         print(f"Bench rotation bonus: {sum(rotation_totals.values()):,} points")

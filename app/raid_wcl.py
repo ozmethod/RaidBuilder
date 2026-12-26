@@ -35,8 +35,13 @@ TOKEN_URL = "https://www.warcraftlogs.com/oauth/token"
 # Forever character pages use the Forever host, but the documented public
 # GraphQL service for Forever is on the main Warcraft Logs host.
 API_URL = "https://www.warcraftlogs.com/api/v2/client"
-ZONES = {"10": (3003, 10, "Barrow Deeps"), "20": (3002, 20, "Hyjal Summit")}
-REPORT_ZONES = {3001, *(z[0] for z in ZONES.values())}  # Onyxia may supply character IDs too.
+ZONES = {
+    "10": (3003, 10, "Barrow Deeps"),
+    "20": (3002, 20, "Hyjal Summit"),
+    # Always the 40-player ranking, also when Onyxia is run as splits.
+    "40": (3001, 40, "Onyxia"),
+}
+REPORT_ZONES = {z[0] for z in ZONES.values()}
 # WCL's own gameData.classes IDs, NOT Blizzard's in-game class IDs.
 CLASS_IDS = dict(
     druid=2, hunter=3, mage=4, paladin=6, priest=7, rogue=8, shaman=9, warlock=10, warrior=11

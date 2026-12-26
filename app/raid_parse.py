@@ -1,9 +1,10 @@
 """Pure Parse Night scoring over saved, verified signup-specific WCL data."""
 
+from raid_types import ANY_NIGHT, is_separate, night_keys
 from raid_wcl import ZONES, find_record, signup_targets, target_key, validate_records
 
 DEFAULT_WEIGHT = 10
-UNKNOWN = 50.0
+UNKNOWN = 30.0  # no parse for this spec: assume a low one
 
 
 def settings(cfg):
@@ -11,9 +12,13 @@ def settings(cfg):
     if not p.get("enabled", False):
         return None
     n, t = p.get("night"), p.get("raid_type")
-    if n not in cfg["nights"] or t not in cfg["raids"] or t not in ZONES:
+    if (
+        n not in {ANY_NIGHT, *cfg["nights"], *night_keys(cfg)}
+        or t not in cfg["raids"]
+        or t not in ZONES
+    ):
         raise ValueError("Choose a valid Parse Night raid and night.")
-    if cfg["raids"][t]["size"] != ZONES[t][1]:
+    if not is_separate(t) and cfg["raids"][t]["size"] != ZONES[t][1]:
         raise ValueError("Parse Night raid size does not match the stored WCL zone.")
     w = p.get("weight", DEFAULT_WEIGHT)
     if type(w) is not int or not 1 <= w <= 1000:

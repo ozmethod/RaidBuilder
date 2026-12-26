@@ -14,6 +14,8 @@ from raid_gui_layout import (
     wrap_label,
 )
 
+LEAD_HELP = "The schedule tries hard to put a raid lead in every raid."
+
 
 class ProfilesDialog:
     def __init__(self, app, *, choose=None, parent=None, on_close=None):
@@ -53,11 +55,12 @@ class ProfilesDialog:
         ttk.Entry(filters, textvariable=self.search, width=8).grid(row=0, column=0, sticky="ew")
         filters.columnconfigure(0, weight=1)
         table, self.tree = scroll_tree(
-            left, columns=("Priority",), show="tree headings", selectmode="browse"
+            left, columns=("Priority", "Lead"), show="tree headings", selectmode="browse"
         )
         for col, title, w in [
             ("#0", "Player", 145),
             ("Priority", "Priority", 70),
+            ("Lead", "Raid lead", 75),
         ]:
             self.tree.heading(col, text=title)
             self.tree.column(col, width=w, minwidth=55, stretch=False)
@@ -74,11 +77,18 @@ class ProfilesDialog:
         form.pack(fill="x")
         self.label = tk.StringVar()
         self.low_priority = tk.BooleanVar(value=False)
+        self.raid_lead = tk.BooleanVar(value=False)
         ttk.Label(form, text="Preferred label").grid(row=0, column=0, sticky="w", pady=3)
         ttk.Entry(form, textvariable=self.label).grid(
             row=0, column=1, sticky="ew", padx=(10, 0), pady=3
         )
         form.columnconfigure(1, weight=1)
+        self.lead_check = ttk.Checkbutton(
+            right, text="Raid lead", variable=self.raid_lead, state="disabled"
+        )
+        self.lead_check.pack(anchor="w", pady=(8, 2))
+        self.lead_text = tk.StringVar(value=LEAD_HELP)
+        wrap_label(ttk.Label(right, textvariable=self.lead_text), 440).pack(fill="x")
         self.priority_check = ttk.Checkbutton(
             right, text="Low roster priority", variable=self.low_priority, state="disabled"
         )
@@ -170,9 +180,14 @@ class ProfilesDialog:
             low = p.get("low_priority", False)
             text = [name, uid, p.get("last_name", ""), *p.get("aliases", [])]
             text.append("low priority" if low else "normal priority")
+            lead = p.get("raid_lead", False)
+            if lead:
+                text.append("raid lead")
             if q not in " ".join(text).casefold():
                 continue
-            i = self.tree.insert("", "end", text=name, values=("Low" if low else "Normal",))
+            i = self.tree.insert(
+                "", "end", text=name, values=("Low" if low else "Normal", "Yes" if lead else "")
+            )
             self.items[i] = (SOURCE, uid)
             if (SOURCE, uid) == target:
                 wanted = i
@@ -188,6 +203,7 @@ class ProfilesDialog:
             self.notes.get("1.0", "end-1c").strip(),
             deepcopy(self.confirmed),
             self.low_priority.get(),
+            self.raid_lead.get(),
         )
 
     def dirty(self):
@@ -218,6 +234,9 @@ class ProfilesDialog:
         self.label.set(p.get("label", ""))
         self.low_priority.set(p.get("low_priority", False))
         self.priority_check.configure(state="normal")
+        self.raid_lead.set(p.get("raid_lead", False))
+        self.show_lead_reason()
+        self.lead_check.configure(state="normal")
         self.notes.delete("1.0", "end")
         self.notes.insert("1.0", p.get("notes", ""))
         self.observed.configure(state="normal")
@@ -249,7 +268,9 @@ class ProfilesDialog:
         self.parses.delete("1.0", "end")
         self.parses.insert(
             "1.0",
-            "\n".join(lines) if lines else "No linked parses. Use Warcraft Logs parses… in Player Management.",
+            "\n".join(lines)
+            if lines
+            else "No linked parses. Use Warcraft Logs parses… in Player Management.",
         )
         self.parses.configure(state="disabled")
         self.confirmed = deepcopy(p.get("confirmed", {}))
@@ -306,10 +327,20 @@ class ProfilesDialog:
             self.confirmed.pop(c)
         self.refresh_off()
 
+    def show_lead_reason(self):
+        source, uid = self.key
+        reason = self.store.data[source][uid].get("raid_lead_reason", "")
+        self.lead_text.set(
+            f"Ticked automatically: {reason[0].lower()}{reason[1:]}. Untick and save if that "
+            "is wrong; it will stay off."
+            if reason
+            else LEAD_HELP
+        )
+
     def save(self):
         if not self.key:
             return
-        label, notes, confirmed, low_priority = self.fields()
+        label, notes, confirmed, low_priority, raid_lead = self.fields()
         try:
             self.store.update(
                 *self.key,
@@ -317,14 +348,18 @@ class ProfilesDialog:
                 notes=notes,
                 confirmed=confirmed,
                 low_priority=low_priority,
+                raid_lead=raid_lead,
             )
         except (OSError, ValueError) as e:
             messagebox.showerror("Could not save profile", str(e), parent=self.window)
             return
         self.snapshot = self.fields()
+        self.show_lead_reason()
         self.refresh(self.key)
         self.app.update_calculate_button()
-        self.status.set("Profile saved. Rebuild to apply priority or confirmed offspec changes.")
+        self.status.set(
+            "Profile saved. Rebuild to apply priority, raid lead or confirmed offspec changes."
+        )
 
     def close(self):
         if self.may_discard():

@@ -11,8 +11,15 @@ from tkinter import filedialog, messagebox, ttk
 
 import raid_log
 from raid_gui_layout import MUTED, fit_window, pin_footer, wrap_label
-from raid_helper_draft import drafts, preview_text
-from raid_helper_publish import Publisher, PublishError, confirmation_text, credential, snowflake
+from raid_helper_draft import channel_label, drafts, preview_text
+from raid_helper_publish import (
+    ID,
+    Publisher,
+    PublishError,
+    confirmation_text,
+    credential,
+    snowflake,
+)
 
 # Retain the advanced draft tools for a future release, without exposing
 # either button in the current publishing workflow.
@@ -105,7 +112,7 @@ class RaidHelperDraftDialog:
         )
         self.key_entry = ttk.Entry(fields, textvariable=self.key, show="*")
         self.key_entry.grid(row=0, column=1, sticky="ew")
-        ttk.Label(fields, text="Destination channel ID").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(fields, text="Destination channel").grid(row=1, column=0, sticky="w", pady=4)
         self.channel_entry = ttk.Entry(fields, textvariable=self.channel)
         self.channel_entry.grid(row=1, column=1, sticky="ew", pady=4)
         ttk.Label(
@@ -150,12 +157,30 @@ class RaidHelperDraftDialog:
         """The single selected draft (for the one-raid tools; the first one for All raids)."""
         return self.selected()[0]
 
+    def chosen_channel(self):
+        """The channel ID for the destination box, which holds a channel's name or its ID.
+
+        Only names of this schedule's signup channels are known; others need their ID.
+        """
+        text = self.channel.get().strip()
+        if ID.fullmatch(text):
+            return text
+        # The selected raid first, in case two channels share a name.
+        for d in [*self.selected(), *self.drafts]:
+            source = d["source_event"]
+            name = source.get("channel_name")
+            if name and text.lstrip("#").casefold() == name.casefold():
+                return snowflake(source.get("channel_id"), "destination channel ID")
+        raise PublishError(
+            "Enter the name of one of this week's signup channels, or any channel's numeric ID."
+        )
+
     def select(self, _=None):
         self.checked = None
         if self.all_selected():
             self.channel.set(OWN_CHANNELS)
         else:
-            self.channel.set(self.current()["source_event"].get("channel_id", ""))
+            self.channel.set(channel_label(self.current()["source_event"]))
         self.channel_entry.configure(state="disabled" if self.all_selected() else "normal")
         self.status.set(IDLE_STATUS)
         self.render()
@@ -165,7 +190,7 @@ class RaidHelperDraftDialog:
         if self.all_selected():
             text = "\n\n".join(
                 f"{'=' * 60}\nDestination channel: "
-                f"{d['source_event'].get('channel_id') or 'NOT AVAILABLE'}\n{preview_text(d)}"
+                f"{channel_label(d['source_event']) or 'NOT AVAILABLE'}\n{preview_text(d)}"
                 for d in self.drafts
             )
             text = f"{len(self.drafts)} announcement(s) will be sent, each to its own channel.\n\n{text}"
@@ -322,13 +347,14 @@ class RaidHelperDraftDialog:
                 return
         else:
             try:
-                channel = snowflake(self.channel.get().strip(), "destination channel ID")
+                channel = self.chosen_channel()
             except PublishError as e:
                 messagebox.showerror("Check channel", str(e), parent=self.window)
                 return
         lines = [
             f"{d['title']} ({d['night']}) to channel "
-            f"{channel or d['source_event'].get('channel_id')}: {d['player_count']} players"
+            f"{self.channel.get().strip() if channel else channel_label(d['source_event'])}: "
+            f"{d['player_count']} players"
             for d in chosen
         ]
         if not messagebox.askyesno(

@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 import raid_log
 import raid_parse as parse
 import raid_reporting as reporting
+import raid_types
 from player_profiles import SOURCE, SPEC_OPTIONS, ProfileStore
 from raid_gui_layout import (
     ACCENT,
@@ -43,10 +44,19 @@ from raid_gui_layout import (
     scroll_text,
     scroll_tree,
     scrollable_form,
+    show_window,
     wrap_button_bar,
     wrap_label,
 )
+from raid_leads import detected
 from raid_paths import APP_DIR, DATA_DIR, FROZEN, ROOT, config_file
+from raid_reporting import (
+    empty_text,
+    lead_text,
+    open_seats,
+    players_by_raid_count,
+    players_signed_up,
+)
 from raid_signup_profiles import SIGNUP_WEIGHTS
 
 CLASSES = {
@@ -55,12 +65,7 @@ CLASSES = {
     ]
     for role, classes in SPEC_OPTIONS.items()
 }
-AVAIL = [
-    ("n1_10", "Tuesday · Barrow"),
-    ("n1_20", "Tuesday · Hyjal"),
-    ("n2_10", "Sunday · Barrow"),
-    ("n2_20", "Sunday · Hyjal"),
-]
+MAX_EVENTS = 14  # any raid on any day, within reason
 WEIGHT_LABELS = {
     "role_shortfall": "Draft-only missing role penalty",
     "confirmed_signup": "Available signup priority",
@@ -68,16 +73,18 @@ WEIGHT_LABELS = {
     "late_signup": "Late signup priority",
     "tentative_signup": "Tentative signup priority",
     "everyone_placed": "Player receives at least one raid",
+    "raid_lead": "Raid has at least one raid lead",
     "fill_slot": "Filled raid slot",
-    "both_raids": "Player receives both raid types",
+    "both_raids": "Player gets both raids after missing out (needs bench rotation)",
     "bench_rotation_10": "Bench rotation — Barrow Deeps",
     "bench_rotation_20": "Bench rotation — Hyjal Summit",
     "bench_rotation_both": "Bench rotation — both raids",
+    "bench_rotation_40": "Bench rotation — Onyxia",
     "buff_base": "Raid buff base value",
     "flex_penalty": "Signed-role change penalty",
     "group_buff_base": "Party buff base value",
     "raid_dps_balance": "Raid melee / ranged imbalance penalty",
-    "party_dps_balance": "Party melee / ranged imbalance penalty",
+    "party_grouping": "Party mixes tanks/melee with healers/ranged (per player)",
     "tank_class_diversity": "Repeated tank class penalty",
     "healer_class_diversity": "Repeated healer class penalty",
 }
@@ -268,6 +275,7 @@ def load_gui_config():
     cfg.setdefault("raid_helper", {})
     for key, default in SIGNUP_WEIGHTS.values():
         cfg.setdefault("weights", {}).setdefault(key, default)
+    cfg["raids"].setdefault(raid_types.ONYXIA, raid_types.onyxia_rules())
     from raid_attendance import ROTATION_WEIGHTS
 
     for key, default in ROTATION_WEIGHTS.items():
@@ -283,10 +291,10 @@ def startup_event_refs():
     refs = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(refs, list)
-        or len(refs) > 4
+        or len(refs) > MAX_EVENTS
         or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
     ):
-        raise ValueError("dev_raid_events.json must contain up to four nonempty event references.")
+        raise ValueError("dev_raid_events.json must contain up to 14 nonempty event references.")
     return refs
 
 
@@ -311,6 +319,9 @@ class RaidApp:
         self.cancelled = False
         self.run_id = 0
         self.running = False
+        self.raid_choices = {}  # {event id: raid type} picked for unclear events
+        self.new_raid_choices = []
+        self.raid_question = None
         self.last_successful_request = None
         self.pending_request = None
         self.last_error = ""
@@ -338,7 +349,7 @@ class RaidApp:
         ttk.Label(top, text="Raid Builder", style="Hero.TLabel").pack(side="left")
         ttk.Label(
             top,
-            text="Tuesday–Monday lockout  •  Barrow Deeps + Hyjal Summit",
+            text="Tuesday–Monday lockout  •  Barrow Deeps + Hyjal Summit + Onyxia",
             style="Muted.TLabel",
         ).pack(side="right", anchor="s")
         # Keep the controls and progress strip outside the notebook. Only
@@ -352,8 +363,8 @@ class RaidApp:
             [
                 ("raids", "Raids scheduled"),
                 ("filled", "Seats filled"),
-                ("placed", "Players placed"),
-                ("both", "Both raids"),
+                ("signed_up", "Players signed up"),
+                ("raid_counts", "Players rostered in 1 / 2 / 3 raids"),
             ]
         ):
             f = ttk.Frame(met, style="Card.TFrame", padding=(14, 9))
@@ -370,8 +381,8 @@ class RaidApp:
             (
                 ("raids", "Raids"),
                 ("filled", "Seats"),
-                ("placed", "Players"),
-                ("both", "Both raids"),
+                ("signed_up", "Signed up"),
+                ("raid_counts", "In 1 / 2 / 3 raids"),
             )
         ):
             f = ttk.Frame(self.summary_compact, style="Card.TFrame", padding=(8, 3))
@@ -475,6 +486,37 @@ class RaidApp:
             lambda e: self.status_label.configure(wraplength=max(1, e.width)),
         )
 
+    def build_onyxia_options(self, body):
+        panel = section(body, "Onyxia")
+        self.onyxia_splits = tk.BooleanVar(value=False)
+        self.onyxia_raiders = tk.StringVar(value=str(raid_types.DEFAULT_SPLIT))
+        row = ttk.Frame(panel, style="Card.TFrame")
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text="Splits", variable=self.onyxia_splits).pack(side="left")
+        ttk.Label(row, text="# of Raiders", style="Card.TLabel").pack(side="left", padx=(18, 6))
+        self.onyxia_raiders_entry = ttk.Entry(
+            row, textvariable=self.onyxia_raiders, width=5, state="disabled"
+        )
+        self.onyxia_raiders_entry.pack(side="left")
+
+        def update(*_):
+            self.onyxia_raiders_entry.configure(
+                state="normal" if self.onyxia_splits.get() else "disabled"
+            )
+            if hasattr(self, "calculate_buttons"):
+                self.update_calculate_button()
+
+        for var in (self.onyxia_splits, self.onyxia_raiders):
+            var.trace_add("write", update)
+        ttk.Label(
+            panel,
+            text="Normally one 40-player raid. With Splits, as many full groups of this size as the signups can fill (at least 2 tanks and 4 healers each).",
+            style="Card.TLabel",
+            foreground=MUTED,
+            wraplength=650,
+        ).pack(anchor="w", pady=(6, 0))
+        return panel
+
     def build_setup(self):
         self.setup_scroll, body = scrollable_form(self.setup)
         self.setup_scroll.pack(fill="both", expand=True)
@@ -496,22 +538,31 @@ class RaidApp:
         self.event_text.configure(relief="solid", borderwidth=1)
         r = ttk.Frame(self.events_frame, style="Card.TFrame")
         r.pack(fill="x")
-        ttk.Button(r, text="Clear", command=lambda: self.event_text.delete("1.0", "end")).pack(
-            side="left"
-        )
+        ttk.Button(r, text="Clear", command=self.clear_events).pack(side="left")
         self.refresh_signups_button = ttk.Button(
             r, text="Refresh signups", command=self.refresh_signups, state="disabled"
         )
         self.refresh_signups_button.pack(side="left", padx=(6, 0))
+        # Switched off until it has been tried with a real server key: set
+        # raid_helper.find_raids_enabled in config.json.
+        self.find_raids_button = ttk.Button(
+            r,
+            text="Find this week's raids…",
+            command=self.find_raids,
+            state="normal"
+            if self.cfg["raid_helper"].get("find_raids_enabled", False) is True
+            else "disabled",
+        )
+        self.find_raids_button.pack(side="left", padx=(6, 0))
         ttk.Label(
             self.events_frame,
-            text="Enter the events for the current Tuesday–Monday raid week.",
+            text="Enter the events for one Tuesday–Monday raid week. A raid can be on any day.",
             style="Card.TLabel",
             wraplength=480,
             foreground=MUTED,
         ).pack(anchor="w", pady=(7, 0))
         self.bench_rotation_enabled = tk.BooleanVar(
-            value=self.cfg.get("bench_rotation_enabled", True)
+            value=self.cfg.get("bench_rotation_enabled", False)
         )
         ttk.Checkbutton(
             body,
@@ -519,24 +570,25 @@ class RaidApp:
             variable=self.bench_rotation_enabled,
             command=lambda: self.update_calculate_button(),
         ).grid(row=1, column=0, sticky="w", pady=(0, 10))
+        self.build_onyxia_options(body).grid(row=2, column=0, sticky="ew", pady=(0, 10))
         parse_panel = section(body, "Parse Night")
-        parse_panel.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        parse_panel.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         self.parse_enabled = tk.BooleanVar(value=False)
         self.parse_targets = {
-            f"{label} · {rc['name']}" + (" — Raid 1" if t == "10" else ""): (n, t)
-            for n, label in self.cfg["nights"].items()
+            raid_types.base_name(rc) + (" — Raid 1" if t == "10" else ""): t
             for t, rc in self.cfg["raids"].items()
             if t in parse.ZONES
         }
+        self.parse_nights = {
+            "First night it runs": raid_types.ANY_NIGHT,
+            **{day: n for n, day in raid_types.night_keys(self.cfg).items()},
+        }
         defaults = self.cfg.get("parse_night", {})
         default_target = next(
-            (
-                label
-                for label, v in self.parse_targets.items()
-                if v == (defaults.get("night", "n1"), defaults.get("raid_type", "20"))
-            ),
+            (label for label, t in self.parse_targets.items() if t == defaults.get("raid_type")),
             next(iter(self.parse_targets), ""),
         )
+        self.parse_night = tk.StringVar(value=next(iter(self.parse_nights)))
         self.parse_target = tk.StringVar(value=default_target)
         self.parse_metric = tk.StringVar(value=defaults.get("metric", "median"))
         self.parse_weight = tk.StringVar(value=str(defaults.get("weight", parse.DEFAULT_WEIGHT)))
@@ -559,15 +611,28 @@ class RaidApp:
             width=24,
         )
         target.grid(row=0, column=1, sticky="ew")
+        ttk.Label(options, text="Night", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=(4, 0)
+        )
+        night = ttk.Combobox(
+            options,
+            textvariable=self.parse_night,
+            values=list(self.parse_nights),
+            state="disabled",
+            width=24,
+        )
+        night.grid(row=1, column=1, sticky="ew", pady=(4, 0))
 
         def update_parse_controls(*_):
-            target.configure(state="readonly" if self.parse_enabled.get() else "disabled")
-            if hasattr(self, "calculate_button"):
+            for box in (target, night):
+                box.configure(state="readonly" if self.parse_enabled.get() else "disabled")
+            if hasattr(self, "calculate_buttons"):
                 self.update_calculate_button()
 
         for var in (
             self.parse_enabled,
             self.parse_target,
+            self.parse_night,
             self.parse_metric,
             self.parse_weight,
         ):
@@ -580,7 +645,7 @@ class RaidApp:
             wraplength=650,
         ).pack(anchor="w", pady=(6, 0))
         recruits = section(body, "PUGs (optional)")
-        recruits.grid(row=3, column=0, sticky="nsew")
+        recruits.grid(row=4, column=0, sticky="nsew")
         ttk.Label(
             recruits,
             text="Model potential PUGs without changing the signup sheets. Choose their class, role and exact raid availability.",
@@ -598,14 +663,20 @@ class RaidApp:
         tools = ttk.Frame(recruits, style="Card.TFrame")
         tools.pack(fill="x", pady=(8, 0))
         ttk.Button(tools, text="Add PUG…", command=self.add_recruit).pack(side="left")
-        self.calculate_button = ttk.Button(
-            tools,
-            text="1 additional raid",
-            command=self.calculate_recruits,
-            state="disabled",
+        self.calculate_buttons = {}
+        for raid_type in raid_types.core_types(self.cfg["raids"]):
+            name = raid_types.base_name(self.cfg["raids"][raid_type]).split()[0]
+            button = ttk.Button(
+                tools,
+                text=f"1 additional {name}",
+                command=lambda t=raid_type: self.calculate_recruits(t),
+                state="disabled",
+            )
+            button.pack(side="left", padx=(6, 0))
+            self.calculate_buttons[raid_type] = button
+        ttk.Button(tools, text="Remove selected", command=self.remove_recruit).pack(
+            side="left", padx=(6, 0)
         )
-        self.calculate_button.pack(side="left", padx=6)
-        ttk.Button(tools, text="Remove selected", command=self.remove_recruit).pack(side="left")
         ttk.Label(
             recruits,
             text="Signups are read-only; no Raid-Helper changes are posted.",
@@ -821,8 +892,32 @@ class RaidApp:
 
         ProfilesDialog(self)
 
+    def add_raid_choices(self, cfg):
+        """Tell the signup import which raids the officer picked for unclear events."""
+        overrides = cfg["raid_helper"].setdefault("overrides", {})
+        for event_id, raid_type in self.raid_choices.items():
+            overrides[event_id] = {**overrides.get(event_id, {}), "raid": raid_type}
+
+    def ask_raids(self, events):
+        """Ask which raid each event is for, then run the same request again.
+
+        Returns False if the officer cancelled or it could not be started again.
+        """
+        from raid_choice_ui import ask_raids
+
+        choices = ask_raids(self.root, events, self.cfg["raids"])
+        if choices is None:
+            self.status.set("Cancelled: no raid was chosen. Previous results are retained.")
+            return False
+        self.raid_choices.update(choices)
+        self.new_raid_choices = list(choices)
+        request = copy.deepcopy(self.pending_request)
+        self.add_raid_choices(request["config"])
+        return self.launch_worker(request) is not False
+
     def wcl_signup_request(self):
         cfg = copy.deepcopy(self.cfg)
+        self.add_raid_choices(cfg)
         cfg["raid_helper"]["tentative"] = "include" if self.tentative.get() else "exclude"
         refs = [
             line.strip() for line in self.event_text.get("1.0", "end").splitlines() if line.strip()
@@ -860,7 +955,11 @@ class RaidApp:
             self.status.set(
                 "Using cached weekly signups for Warcraft Logs. No signup requests sent."
             )
-            WCLDialog(self, data, loaded_request["config"])
+            WCLDialog(
+                self,
+                data,
+                raid_types.for_events(loaded_request["config"], data.get("event_sources", {})),
+            )
             return
         if not req["events"]:
             from raid_wcl_ui import WCLDialog
@@ -872,10 +971,10 @@ class RaidApp:
                 saved_only=True,
             )
             return
-        if len(req["events"]) > 4:
+        if len(req["events"]) > MAX_EVENTS:
             messagebox.showerror(
                 "Check setup",
-                "Enter one to four Raid-Helper event links, IDs or JSON paths.",
+                "Enter 1 to 14 Raid-Helper event links, IDs or JSON paths.",
                 parent=self.root,
             )
             return
@@ -885,7 +984,7 @@ class RaidApp:
         if self.wcl_signup_request() != req:
             self.status.set("Setup changed. Signup load discarded; reopen Warcraft Logs parses.")
             return
-        cfg = req["config"]
+        cfg = raid_types.for_events(req["config"], data.get("event_sources", {}))
         try:
             self.profile_store.observe(
                 data["planning_rows"],
@@ -923,7 +1022,7 @@ class RaidApp:
     def refresh_recruits(self):
         clear_tree(self.recruit_tree)
         for i, r in enumerate(self.recruits):
-            availability = ", ".join(name for key, name in AVAIL if key in r["availability"])
+            availability = raid_types.availability_text(self.cfg, r["availability"])
             self.recruit_tree.insert(
                 "",
                 "end",
@@ -957,9 +1056,10 @@ class RaidApp:
 
     def update_calculate_button(self):
         state = "normal" if self.can_calculate() else "disabled"
-        self.calculate_button.configure(state=state)
+        for button in self.calculate_buttons.values():
+            button.configure(state=state)
 
-    def calculate_recruits(self):
+    def calculate_recruits(self, raid_type):
         if not self.can_calculate():
             messagebox.showinfo(
                 "Build a schedule first",
@@ -970,8 +1070,10 @@ class RaidApp:
         req = copy.deepcopy(self.last_successful_request)
         req.update(
             operation="calculate_recruits",
+            raid_type=raid_type,
             planning_rows=self.result["planning_rows"],
             rosters=self.result["rosters"],
+            event_sources=self.result.get("event_sources", {}),
             planning_offspecs=self.result.get("planning_offspecs", {}),
             planning_low_priority_ids=self.result.get("planning_low_priority_ids", []),
         )
@@ -988,7 +1090,7 @@ class RaidApp:
         d.title("Add PUG")
         d.transient(self.root)
         d.grab_set()
-        fit_window(d, (470, 380), (340, 260))
+        fit_window(d, (470, 540), (340, 260))
         outer = ttk.Frame(d, padding=12)
         outer.pack(fill="both", expand=True)
         viewport, f = scrollable_form(outer, style="Card.TFrame", background=CARD)
@@ -1018,20 +1120,31 @@ class RaidApp:
         ttk.Label(f, text="Available raids", style="Section.TLabel").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(12, 4)
         )
-        checks = {}
-        for i, (key, label) in enumerate(AVAIL):
-            checks[key] = tk.BooleanVar(value=key.endswith("_10"))
-            ttk.Checkbutton(f, text=label, variable=checks[key]).grid(
+        checks, days = {}, {}
+        for i, (t, rc) in enumerate(self.cfg["raids"].items()):
+            checks[t] = tk.BooleanVar(value=t == "10")
+            ttk.Checkbutton(f, text=raid_types.base_name(rc), variable=checks[t]).grid(
                 row=4 + i // 2, column=i % 2, sticky="w", pady=4
+            )
+        ttk.Label(f, text="Available days", style="Section.TLabel").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(12, 4)
+        )
+        for i, (n, day) in enumerate(raid_types.night_keys(self.cfg).items()):
+            days[n] = tk.BooleanVar(value=True)
+            ttk.Checkbutton(f, text=day, variable=days[n]).grid(
+                row=9 + i // 2, column=i % 2, sticky="w", pady=2
             )
 
         def save():
             n = name.get().strip()
-            avail = [k for k, v in checks.items() if v.get()]
+            nights = [n for n, v in days.items() if v.get()]
+            if len(nights) == len(days):
+                nights = [raid_types.ANY_NIGHT]
+            avail = [f"{n}_{t}" for t, v in checks.items() if v.get() for n in nights]
             if not n or not avail or n.casefold() in {r["name"].casefold() for r in self.recruits}:
                 messagebox.showerror(
                     "Invalid player",
-                    "Enter a unique name and select at least one raid.",
+                    "Enter a unique name and select at least one raid and day.",
                     parent=d,
                 )
                 return
@@ -1173,7 +1286,7 @@ class RaidApp:
             if attendance:
                 week, action = attendance
                 self.status.set(f"Attendance {action} for lockout week {week}.")
-        if not any(not r["cancelled"] for r in self.result["rosters"]):
+        if not any(r["members"] for r in self.result["rosters"]):
             messagebox.showinfo(
                 "No active raids",
                 "There are no active raid rosters to export.",
@@ -1244,7 +1357,11 @@ class RaidApp:
             messagebox.showerror("Could not open team rosters", str(e), parent=self.root)
 
     def adopt_recruits(self, request):
-        """Add the PUGs of a loaded team roster to Setup, so a rebuild includes them."""
+        """Bring a loaded team roster's PUGs and Onyxia splits to Setup for a rebuild."""
+        split = raid_types.onyxia_split(request["config"])
+        self.onyxia_splits.set(split is not None)
+        if split is not None:
+            self.onyxia_raiders.set(str(split))
         have = {r["name"].casefold() for r in self.recruits}
         new = [r for r in request.get("recruits", []) if r["name"].casefold() not in have]
         if new:
@@ -1319,9 +1436,7 @@ class RaidApp:
         win = self.result_windows[name]
         if name == "comparison":
             self.render_comparison()
-        win.deiconify()
-        win.lift()
-        win.focus_set()
+        show_window(win)
 
     def update_result_buttons(self):
         state = "normal" if not self.running and self.result is not None else "disabled"
@@ -1345,6 +1460,7 @@ class RaidApp:
                 "Both raids",
                 "Eligible but only one / none",
                 "Unplaced",
+                "Signed up for Onyxia, not in it",
                 "Unavailable",
                 "Signup conflicts",
             ],
@@ -1355,8 +1471,8 @@ class RaidApp:
         self.filter.trace_add("write", lambda *_: self.show_players())
         holder, self.player_tree = tree(
             self.players,
-            ["Player", "Tuesday", "Sunday", "Both"],
-            [185, 355, 355, 85],
+            ["Player", *raid_types.WEEK, "Both"],
+            [185, *[400] * 7, 85],
             height=16,
         )
         holder.pack(fill="both", expand=True)
@@ -1501,6 +1617,22 @@ class RaidApp:
                 reporting.comparison_report(self.roster_baseline, self.result)
             )
 
+    def clear_events(self):
+        self.event_text.delete("1.0", "end")
+        self.raid_choices = {}
+
+    def find_raids(self):
+        from raid_helper_find_ui import FindRaidsDialog
+
+        FindRaidsDialog(self, MAX_EVENTS)
+
+    def use_events(self, refs):
+        """Replace the signup sources with these events."""
+        self.clear_events()
+        self.event_text.insert("1.0", "\n".join(refs))
+        self.update_calculate_button()
+        self.status.set(f"{len(refs)} event(s) added. Click Build raid schedule.")
+
     def reset_raid_week(self):
         """Clear the current week's inputs/results without changing saved profiles or settings."""
         if self.running:
@@ -1528,9 +1660,10 @@ class RaidApp:
         self.last_error = ""
         self.cancelled = False
         self.started = 0
-        self.event_text.delete("1.0", "end")
+        self.clear_events()
         self.recruits.clear()
         self.refresh_recruits()
+        self.onyxia_splits.set(False)
         for value in self.metrics.values():
             value.set("—")
         for widget in (
@@ -1591,12 +1724,15 @@ class RaidApp:
         cfg["solver"]["absolute_gap_points"] = max(0, improvement - 1) if self.adaptive.get() else 0
         cfg["allow_cross_role"] = self.cross_role.get()
         cfg["bench_rotation_enabled"] = self.bench_rotation_enabled.get()
+        self.add_raid_choices(cfg)
+        if self.onyxia_splits.get() is True:
+            cfg = raid_types.with_onyxia(cfg, raid_types.split_size(self.onyxia_raiders.get()))
         cfg["raid_helper"]["tentative"] = "include" if self.tentative.get() else "exclude"
         refs = [
             line.strip() for line in self.event_text.get("1.0", "end").splitlines() if line.strip()
         ]
-        if require_events and not 1 <= len(refs) <= 4:
-            raise ValueError("Enter one to four Raid-Helper event links, IDs or JSON paths.")
+        if require_events and not 1 <= len(refs) <= MAX_EVENTS:
+            raise ValueError("Enter 1 to 14 Raid-Helper event links, IDs or JSON paths.")
         try:
             budget = int(self.relationship_budget.get())
             if not 0 <= budget <= 1000000:
@@ -1624,13 +1760,16 @@ class RaidApp:
             else []
         )
         low_priority = self.profile_store.low_priority_ids(SOURCE) if self.profile_store else []
+        raid_leads = self.profile_store.raid_lead_ids(SOURCE) if self.profile_store else []
+        not_raid_leads = self.profile_store.not_raid_lead_ids(SOURCE) if self.profile_store else []
         cache = {}
         cfg.setdefault("parse_night", {})["enabled"] = False
         if self.parse_enabled.get() is True:
             if self.profile_store is None:
                 raise ValueError("Parse Night requires saved player profiles.")
             try:
-                n, t = self.parse_targets[self.parse_target.get()]
+                t = self.parse_targets[self.parse_target.get()]
+                n = self.parse_nights[self.parse_night.get()]
                 weight = int(self.parse_weight.get())
             except (ValueError, KeyError):
                 raise ValueError(
@@ -1651,6 +1790,8 @@ class RaidApp:
                 )
         return dict(
             low_priority_ids=low_priority,
+            raid_lead_ids=raid_leads,
+            not_raid_lead_ids=not_raid_leads,
             relationship_pairs=pairs,
             config=cfg,
             events=refs,
@@ -1702,6 +1843,7 @@ class RaidApp:
         self.cancelled = False
         self.started = time.monotonic()
         self.pending_request = req
+        self.raid_question = None
         self.wcl_loaded = None
         self.team_fresh = False
         self.update_calculate_button()
@@ -1770,16 +1912,33 @@ class RaidApp:
         )
         if self.profile_store:
             try:
-                cfg = self.last_successful_request["config"]
+                cfg = raid_types.for_events(
+                    self.last_successful_request["config"], self.result.get("event_sources", {})
+                )
                 self.profile_store.observe(
                     self.result["planning_rows"],
                     self.result["profile_source"],
                     cfg["nights"],
                     cfg["raids"],
                 )
+                self.mark_raid_leads()
             except (OSError, ValueError) as e:
                 self.status.set("Schedule ready, but player profiles could not be saved.")
                 messagebox.showwarning("Profiles not saved", str(e), parent=self.root)
+
+    def mark_raid_leads(self):
+        """Remember who posted or was named in this week's signups as a raid lead."""
+        marked = self.profile_store.mark_raid_leads(
+            SOURCE, detected(self.result.get("event_sources", {}))
+        )
+        if not marked:
+            return
+        # The schedule already counted them, so it still matches the current setup.
+        request = self.last_successful_request
+        request["raid_lead_ids"] = sorted({*request.get("raid_lead_ids", []), *marked})
+        profiles = self.profile_store.data[SOURCE]
+        names = ", ".join(profiles[u]["label"] or profiles[u]["last_name"] for u in marked)
+        self.status.set(f"{self.status.get()} New raid leads from the signups: {names}.")
 
     def poll(self):
         """Handle solver messages and refresh the controls; keeps going after any error."""
@@ -1847,7 +2006,13 @@ class RaidApp:
                         messagebox.showinfo(
                             "Additional raid PUGs", plan["message"], parent=self.root
                         )
+                elif kind == "choose_raid" and not self.cancelled:
+                    self.raid_question = msg["events"]
                 elif kind == "error" and not self.cancelled:
+                    # A wrong pick (such as the same raid twice) must be asked again.
+                    for event_id in self.new_raid_choices:
+                        self.raid_choices.pop(event_id, None)
+                    self.new_raid_choices = []
                     self.status.set("Run failed — check input.")
                     self.last_error = msg.get("detail", "")
                     raid_log.write("Solver process", self.last_error or msg["message"])
@@ -1871,6 +2036,11 @@ class RaidApp:
                             f"Solver exited with code {msg['code']}. Check Python dependencies."
                         )
                     self.finish()
+                    if self.raid_question and not self.cancelled:
+                        if self.ask_raids(self.raid_question):
+                            continue
+                    elif not self.cancelled and not msg["code"]:
+                        self.new_raid_choices = []
                     loaded = self.team_fresh and not self.cancelled and not msg["code"]
                     callback = self.team_loaded if loaded else self.team_failed
                     self.team_loaded = self.team_failed = None
@@ -1922,8 +2092,8 @@ class RaidApp:
         for k, v in [
             ("raids", m["raids"]),
             ("filled", f"{m['filled']}/{m['capacity']}"),
-            ("placed", f"{m['placed']}/{m['eligible']}"),
-            ("both", f"{m['both']}/{m['both_possible']}"),
+            ("signed_up", players_signed_up(self.result)),
+            ("raid_counts", " / ".join(map(str, players_by_raid_count(self.result)))),
         ]:
             self.metrics[k].set(str(v))
         clear_tree(self.raid_tree)
@@ -1933,9 +2103,9 @@ class RaidApp:
                 "end",
                 iid=str(i),
                 values=(
-                    r["night"].replace("Night 1 (Tue)", "Tue").replace("Night 2 (Sun)", "Sun")
+                    "/".join(day[:3] for day in r["night"].split("/"))
                     + " · "
-                    + r["name"].replace(" (10)", "").replace(" (20)", "")
+                    + r["name"].replace(" (10)", "").replace(" (20)", "").replace(" (40)", "")
                     + (" ★" if r.get("parse_summary") else ""),
                     f"Incomplete {len(r['draft_members'])}/{r['size']}"
                     if r.get("incomplete")
@@ -2032,12 +2202,23 @@ class RaidApp:
         roles = r["roles"]
         mix = r["mix"]
         short = sum(r["shortages"].values())
+        lead = lead_text(self.result, r)
         self.raid_desc.set(
             f"{len(r['members'])}/{r['size']} seats · {roles.get('tank', 0)} tanks / {roles.get('healer', 0)} healers / {roles.get('dps', 0)} DPS · {mix['melee']} melee / {mix['ranged']} ranged · {r['score']} buff points"
+            + (f" · {empty_text(r)}" if empty_text(r) else "")
             + (f" · {short} role shortages" if short else "")
+            + (f"\n{lead}" if lead else "")
             + ("\n" + parse.describe(r["parse_summary"]) if r.get("parse_summary") else "")
         )
         descriptions = []
+        empty = open_seats(r)
+
+        def show_empty(party):
+            for _ in range(empty.pop(party, 0)):
+                self.party_tree.insert(
+                    "", "end", values=(party, "EMPTY", "", "Open seat", ""), tags=("vacant",)
+                )
+
         for g in r["groups"]:
             for p in g["members"]:
                 self.party_tree.insert(
@@ -2052,6 +2233,7 @@ class RaidApp:
                     ),
                     tags=(p["role"],),
                 )
+            show_empty(g["number"])
             descriptions.append(
                 "Group "
                 + str(g["number"])
@@ -2063,6 +2245,8 @@ class RaidApp:
                     or "None"
                 )
             )
+        for party in list(empty):
+            show_empty(party)
         set_text(self.party_buffs, "\n".join(descriptions))
         for b in r["effects"]:
             self.effect_tree.insert(
@@ -2080,6 +2264,15 @@ class RaidApp:
         if not self.result:
             return
         clear_tree(self.player_tree)
+        days = {
+            raid_types.night_name(self.cfg, n): n
+            for n in self.result.get("night_names", self.cfg["nights"])
+        }
+        self.player_tree["displaycolumns"] = [
+            "Player",
+            *(day for day in raid_types.WEEK if day in days),
+            "Both",
+        ]
         q = self.search.get().casefold()
         f = self.filter.get()
         for p in sorted(self.result["players"], key=lambda p: p["name"].casefold()):
@@ -2091,7 +2284,10 @@ class RaidApp:
                 continue
             if f == "Unplaced" and not (p["eligible"] and not p["placed"]):
                 continue
-            if f == "Unavailable" and p["eligible"]:
+            separate = p.get("separate", {})
+            if f == "Signed up for Onyxia, not in it" and separate.get(raid_types.ONYXIA, True):
+                continue
+            if f == "Unavailable" and (p["eligible"] or separate):
                 continue
             if f == "Signup conflicts" and not p.get("warnings"):
                 continue
@@ -2101,8 +2297,7 @@ class RaidApp:
                 "end",
                 values=(
                     p["name"],
-                    p["nights"].get("n1", ""),
-                    p["nights"].get("n2", ""),
+                    *(p["nights"].get(days.get(day), "") for day in raid_types.WEEK),
                     status,
                 ),
                 tags=("both",)

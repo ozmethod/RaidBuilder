@@ -11,6 +11,11 @@ def capacity(rc):
     return int(rc["size"])
 
 
+def minimum_size(rc):
+    """The fewest players the raid runs with: all of its seats, except for Onyxia."""
+    return int(rc.get("min_size", rc["size"]))
+
+
 def minimums(rc):
     return (rc["min_tanks"], rc["min_healers"], rc["min_dps"])
 
@@ -25,7 +30,7 @@ def role_mask(roles):
 
 @lru_cache(maxsize=128)
 def _demand_vectors(size, mins, maxs, run):
-    """All role totals that exactly fill `run` raids."""
+    """All role totals that make `run` raids of `size` players."""
 
     full = {
         (a, b, size - a - b)
@@ -41,7 +46,8 @@ def _demand_vectors(size, mins, maxs, run):
 
 
 def demands(rc, run):
-    return _demand_vectors(capacity(rc), minimums(rc), maximums(rc), run)
+    # Whoever can fill a bigger raid can also fill the smallest one that may run.
+    return _demand_vectors(minimum_size(rc), minimums(rc), maximums(rc), run)
 
 
 def needs(vector, mask):
@@ -82,9 +88,11 @@ def enforce_if_viable(model, pool, rc, run, active, name, cache=None):
 
 
 def ready(members, rc):
-    """A raid is ready only with every seat filled and every role minimum met."""
+    """Enough players (every seat, or Onyxia's minimum) and every role minimum met."""
     counts = Counter(r for _, r in members)
-    return len(members) == capacity(rc) and all(counts[r] >= v for r, v in zip(ROLES, minimums(rc)))
+    return minimum_size(rc) <= len(members) <= capacity(rc) and all(
+        counts[r] >= v for r, v in zip(ROLES, minimums(rc))
+    )
 
 
 def draft_members(pool, rc, prefer=lambda p: 0):

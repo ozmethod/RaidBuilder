@@ -19,6 +19,7 @@ from raid_gui_layout import (
     wrap_label,
 )
 from raid_paths import FROZEN
+from raid_types import for_events
 from raid_wcl import (
     LOOKUP_WATCHDOG_SECONDS,
     ZONES,
@@ -76,13 +77,19 @@ def parse_table_columns(detailed=False, zones=None):
         *[
             (
                 f"{raid}:med_best",
-                f"{''.join(word[0].upper() for word in zone[2].split())} Med/Best",
+                f"{zone_initials(zone[2])} Med/Best",
                 145,
             )
             for raid, zone in zones.items()
         ],
         ("status", "Status", 230),
     ]
+
+
+def zone_initials(name):
+    """'BD' for Barrow Deeps; a single word such as Onyxia stays readable."""
+    words = name.split()
+    return "".join(word[0].upper() for word in words) if len(words) > 1 else name
 
 
 def parse_record_status(record, failed=False):
@@ -226,7 +233,10 @@ class WCLDialog:
         result = app.result if result is None else result
         self.source = result["profile_source"]
         require_active_source(self.source)
-        config = app.last_successful_request["config"] if config is None else config
+        if config is None:
+            config = for_events(
+                app.last_successful_request["config"], result.get("event_sources", {})
+            )
         self.profile_import_enabled = (
             config.get("warcraft_logs", {}).get("profile_import_enabled", True) is True
         )

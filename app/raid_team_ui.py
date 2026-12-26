@@ -16,6 +16,7 @@ from raid_gui_layout import (
     scrollable_form,
     wrap_label,
 )
+from raid_helper import RaidHelperError
 from raid_team_diff_ui import open_compare, review_changes
 
 HELP_FOLDER = (
@@ -31,7 +32,7 @@ HELP_GITHUB = (
 def run_in_background(window, work, done):
     """Run work() off the window's thread, then done(result, error) back on it.
 
-    Shared folders and GitHub can take many seconds to answer; the window must not
+    Shared folders, GitHub and Raid-Helper can take many seconds to answer; the window must not
     freeze meanwhile. error is a message for the officer, or None. done is skipped
     when the window was closed in the meantime.
     """
@@ -40,11 +41,11 @@ def run_in_background(window, work, done):
     def task():
         try:
             box.put((work(), None))
-        except (team.TeamError, OSError) as e:
+        except (team.TeamError, RaidHelperError, OSError) as e:
             box.put((None, str(e)))
         except Exception as e:
-            raid_log.write("Team files task")
-            box.put((None, f"Unexpected problem with the team files: {e}"))
+            raid_log.write("Background task")
+            box.put((None, f"Unexpected problem: {e}"))
 
     def poll():
         if not window.winfo_exists():
@@ -56,7 +57,7 @@ def run_in_background(window, work, done):
             return
         done(result, error)
 
-    threading.Thread(target=task, name="team-files", daemon=True).start()
+    threading.Thread(target=task, name="background-task", daemon=True).start()
     window.after(10, poll)
 
 
@@ -356,11 +357,13 @@ def load_roster(
     Returns True when installed.
     """
     before = base or (app.result, app.last_successful_request)
-    result, request, doc = team.with_pugs(*before, doc)
+    result, request, doc = team.with_pugs(*team.with_onyxia(*before, doc), doc)
     when = team.local_label(doc["created_at"])
     try:
         editor = RosterEditor(result, request)
-        before_doc = team.build_proposal(editor, "Current schedule") if review else None
+        before_doc = (
+            team.build_proposal(RosterEditor(*before), "Current schedule") if review else None
+        )
         report = team.import_proposal(editor, doc, name)
         after_doc = team.build_proposal(editor, doc["author"]) if review else None
     except (ValueError, team.TeamError) as e:

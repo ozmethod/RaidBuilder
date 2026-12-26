@@ -5,8 +5,8 @@ feature is built, how to test and package it, and what is still to do. Raid lead
 officers who only want to use the program should read **README.md** (the user guide)
 instead.
 
-**What it is.** A Python/Tkinter desktop tool that builds Barrow Deeps (10-player) and
-Hyjal Summit (20-player) raid rosters from Raid-Helper signups with an OR-Tools CP-SAT
+**What it is.** A Python/Tkinter desktop tool that builds Barrow Deeps (10-player),
+Hyjal Summit (20-player) and Onyxia (40-player, or splits) raid rosters from Raid-Helper signups with an OR-Tools CP-SAT
 optimizer, and then helps officers edit, compare, share, export and track them. Normal
 signup import, optimization and local exports only read from Raid-Helper and Discord.
 The one exception is the guarded Raid-Helper publishing beta (section 14), which is
@@ -26,10 +26,10 @@ currently switched off.
 
 ## Current status
 
-- **Tests:** 282 offline regression tests pass on a virtual X display; ruff lint and
+- **Tests:** 359 offline regression tests pass on a virtual X display; ruff lint and
   format checks are clean.
 - **Live-validation gaps (nothing below has been tried against the real service):**
-  individual named-character lookup on Warcraft Logs, the WCL guild import (and whether
+  individual named-character lookup on Warcraft Logs, Onyxia parses (zone 3001, size 40), the WCL guild import (and whether
   WCL exposes a character `level`), native Raid-Helper writes, the GitHub team-files
   transport, and the Windows `.exe` build itself.
 - **Worked in real use:** WCL report import and parse refresh, schedule building,
@@ -61,7 +61,7 @@ not a booking.
 | `app/` | Python application and optimizer modules |
 | `config/` | `config.json` (raids, role limits, weights, solver, event defaults) and `buffs.json` |
 | `data/` | Local persistent data, created as needed: player profiles, WCL parse history, attendance history, team settings, and (private testing only) saved WCL credentials. Never distributed |
-| `dev/` | Private testing fixtures: `dev_raid_events.json` (preloads four test events) and `dev_wcl_credentials.enabled` (allows saving WCL credentials). Never shipped |
+| `dev/` | Private testing fixtures: `dev_raid_events.json` (preloads test events) and `dev_wcl_credentials.enabled` (allows saving WCL credentials). Never shipped |
 | `tests/` | Offline regression tests and fixtures |
 | `tools/` | Requirements, ruff config and the PyInstaller recipe |
 | `.github/workflows/` | The GitHub Actions job that builds the Windows `.exe` |
@@ -103,11 +103,11 @@ attendance files.
 
 | Change | Reason |
 | --- | --- |
-| A player can attend at most one raid on each night. | Prevents overlapping assignments. |
+| A player can attend at most one core raid (Barrow Deeps, Hyjal Summit) on each night, counting both nights of a two-night raid. Onyxia is exempt; see *Onyxia* in section 2. | Prevents overlapping assignments. |
 | A player may complete each raid type only once per lockout week, across all nights and all roster numbers. | Prevents a player from repeating Barrow Deeps or Hyjal Summit even when different groups run. |
 | Tuesday is the start of the week, and Monday is the last day. | Matches WoW's weekly reset instead of a calendar-week convention. |
 | The Unix startTime timestamp takes precedence over the date string and is converted to the configured event timezone (default America/New_York). If the timestamp is missing, the valid date string is used. | Prevents UTC date rollover from putting an event on the wrong night. |
-| Reject events that span different Tuesday–Monday lockout weeks. Map events by their configured weekday, not by input order. | Avoids accidentally mixing different resets or swapping Tuesday and Sunday. |
+| Reject events that span different Tuesday–Monday lockout weeks. Map events by their weekday, not by input order. | Avoids accidentally mixing different resets or swapping Tuesday and Sunday. |
 | Blank or missing signups do not confer availability. Signup for a particular raid is required, even if another raid runs that night. An explicit ABSENT mark makes that raid unavailable, not the whole night. A valid signup for another raid that night wins and generates a warning. | Avoids scheduling someone for a raid or date they did not volunteer for. |
 | Merge Raid-Helper signups by Discord user ID and retain the individual event's class, spec and role. | Treats the same person as one player without discarding role changes between signups. |
 
@@ -135,23 +135,63 @@ minimums, weekly lockouts and fill rules are unchanged. Incomplete drafts
 prefer higher-priority signups at the same required role coverage and seat
 count. The relationship pass cannot reduce the total signup preference score.
 Assigned fallback statuses are shown in the text report and player schedule.
-Tentative signups remain included by default and can be excluded. Unknown Raid-Helper spec names or ambiguous event
-titles can be corrected via the overrides in `config/config.json`.
+Tentative signups remain included by default and can be excluded. Unknown Raid-Helper spec names can be corrected via
+the overrides in `config/config.json`. For events whose raid can't be told, the worker
+emits `choose_raid`; the app asks (`raid_choice_ui.py`), adds the picks to the request's
+`raid_helper.overrides` and runs it again. Picks last until Clear or Reset raid week, and a
+pick that leads to an error is asked again.
 
 ### 2. Dynamic raid counts and cancellation
 
-The supplied configuration schedules Tuesday and Sunday (Tuesday–Monday
-weekly reset), with five-player parties and these roster constraints:
+Any raid can be on any day of the Tuesday–Monday week, with five-player parties and these
+roster constraints:
 
 | Raid | Seats (all must be filled) | Tanks | Healers | Minimum DPS |
 | --- | ---: | ---: | ---: | ---: |
 | Barrow Deeps | 10 | 2 | 2–3 | 5 |
 | Hyjal Summit | 20 | 2–3 | 4–6 | 10 |
+| Onyxia | 40 (runs with 35 or more) | 2–3 | 6–7 | 25 |
+| Onyxia, splits of N | N (6–40) | 2–3 | 4–7 | min(N÷2, N−6) |
+
+**Nights.** `night_keys()` in `app/raid_types.py` gives each weekday a key in date order:
+`n1` Tuesday, `n1b`–`n1e` Wednesday to Saturday, `n2` Sunday, `n2g` Monday (`n1` and `n2` match
+saved history and team rosters). `for_events()` fits the config to a week: only the nights
+in use, `event_slots` (raids without an event are not reported as cancelled), and `clashes`,
+the pairs of raids one player cannot combine beyond "two core raids on one night". PUGs and
+Parse Night use the placeholder night `any`.
+
+**Two-night raids.** One night is the default. `later_nights()` in `raid_helper.py` reads the
+title only: two or more weekday names, or "two nights" / "2-night" / "2 days". The event
+source then stores `later_nights` (`{night key: days after the start}`), also in attendance
+snapshots and team files, and its players are busy on those nights too. If the start day is
+not one of the named days, it counts as two nights in a row with a signup warning. A night
+after Monday belongs to the next lockout week and is ignored.
+
+**Onyxia.** Raid key `"40"` (kept for any split size); all of its rules live in
+`app/raid_types.py`.
+
+- *Recognition:* `find_raid()` in `raid_helper.py` checks title, description, then channel
+  name, and the first one that names a single raid wins. "Onyxia" or "Ony" beats an
+  "N Man" size, unless Barrow or Hyjal is named too. In a description the raid's name
+  beats a size. The import summary says when the title was not the source.
+- *Conflicts:* none with the core raids, unless `startTime` is identical, including the
+  second night of a two-night raid (an unknown start never conflicts). Once per player per
+  week, like any raid type.
+- *Splits:* the Setup checkbox replaces `raids["40"]` in the run's request through
+  `onyxia_rules(N)`; the saved config is untouched. Split raids repeat like 10-player ones.
+- *Solving:* `solve()` puts Onyxia in a model of its own unless a start time ties it to a
+  core raid, and `merge_results()` joins the parts. The time limit applies per pass, so
+  weeks with Onyxia can take up to twice as long.
+- *Fairness:* no part in the first-raid and both-raids bonuses or
+  the combined streak. It has its own weight, `bench_rotation_40`, and
+  its own attendance entry. `players[].separate` in a result says who signed up and got in.
+- *Weeks without Onyxia signups* show no cancelled Onyxia raid.
+- *Team rosters:* a proposal stores `onyxia_split`, and loading it switches Setup to match.
 
 All role limits and the full-raid requirement apply together, not instead of
 one another. There is no separate DPS maximum beyond capacity and required
-support roles. The repeat-raid policy specifically applies to 10-player
-raids; changing arbitrary raid sizes is not a supported GUI feature.
+support roles. The repeat-raid policy applies to 10-player raids and
+Onyxia splits; changing arbitrary raid sizes is not a supported GUI feature.
 
 - 10-player Barrow Deeps groups have no arbitrary weekly cap. Candidate
   groups are generated from the signup pool for each night, and any
@@ -159,7 +199,9 @@ raids; changing arbitrary raid sizes is not a supported GUI feature.
   that night are full. All Barrow Deeps groups share the same weekly lockout.
   This allows extra groups without spreading players across half-filled ones.
 - Hyjal Summit remains one 20-player candidate group per configured night.
-- A raid is ready to run only when all of its seats are filled **and** all configured tank,
+- Onyxia is ready with 35 to 40 players (`min_size` in its rules, `viability.minimum_size()`);
+  splits must be full. Empty seats are listed by `raid_reporting.open_seats()`.
+- Any other raid is ready to run only when all of its seats are filled **and** all configured tank,
   healer and DPS minimums are met. Tank/healer maximums remain hard limits.
 - Cancellation is prohibited when distinct eligible players, after other
   assignments and weekly lockouts, can actually meet those seats and roles.
@@ -230,8 +272,12 @@ an eligible alternate role.
 ### 4. Better composition preferences
 
 - Prefer a roughly even melee/ranged DPS mix per raid; the penalty starts
-  when the numbers differ by more than one. A lighter penalty applies
-  inside each five-player party. Unknown DPS styles are not invented.
+  when the numbers differ by more than one. Unknown DPS styles are not invented.
+- Inside a raid, prefer parties of tanks and melee, and parties of healers and ranged. Each
+  party loses `weights.party_grouping` (20) for every player on its smaller side
+  (`out_of_place()`). It stays below the raid mix penalty (40), so tidy parties never cost the
+  raid its balance, and a strong party buff such as Mana Spring can still outweigh it.
+- Devotion Aura only has a value for tanks, so it earns nothing in a party without one.
 - Prefer different tank classes and a mix of healer classes. The engine
   charges for each same-class pair rather than forbidding duplicates.
   A 2+2 healer mix is preferable to 3+1 when other scores are equal.
@@ -286,7 +332,9 @@ single-target cooldowns are outside the existing scope.
 ### 6. Participation: give everyone both raids
 
 Add one 80-point bonus for a player receiving both different raid types
-during the week, equivalent to a weight-2 buff (base 40 × 2). This is a
+during the week, only if they have a combined missed-opportunity credit: in their latest
+eligible week they could have had both and did not (see *Bench rotation across weeks*). With
+bench rotation off, nobody gets it. It adds to the combined rotation bonus. This is a
 preference, not a mandatory requirement for people who cannot attend both.
 It is separate from the existing reward for getting each player at least
 one raid and does not award points for repeating the same raid type.
@@ -322,20 +370,21 @@ Default scoring in `config/config.json`:
 | Goal | Points |
 | --- | ---: |
 | Missing required tank/healer/DPS (manual draft only) | −10,000 per role shortfall |
-| Player placed in at least one raid | +1,000 |
+| Player placed in at least one core raid they signed up for as more than tentative | +1,000 |
 | Filled raid seat | +300 |
 | Available signup assignment | +1,500 |
 | Bench signup assignment | +1,450 |
 | Late signup assignment | +500 |
 | Tentative signup assignment | +0 |
-| Player placed in both raid types | +80 |
+| Player placed in both raid types after missing that last time (bench rotation on) | +80 |
 | Barrow Deeps bench rotation | +40 per consecutive missed eligible BD opportunity, capped at 3 |
 | Hyjal Summit bench rotation | +40 per consecutive missed eligible HS opportunity, capped at 3 |
+| Onyxia bench rotation | +40 per consecutive missed eligible Onyxia opportunity, capped at 3 |
 | Combined bench rotation | +40 per consecutive eligible week with fewer than two raids, capped at 3; awarded for receiving both |
 | Raid-wide buff base | 40 × effect weight, adjusted for beneficiaries |
 | Change from event-specific signed role | −5 |
 | Raid melee/ranged imbalance beyond one | −40 per excess |
-| Party melee/ranged imbalance beyond one | −2 per excess |
+| Party mixes tanks/melee with healers/ranged | −20 per player on the smaller side |
 | Same-class tank pair | −80 |
 | Same-class healer pair | −40 |
 | Party buff base | 1 × effect weight and beneficiary value |
@@ -390,11 +439,13 @@ Earlier tests showed how hypothetical tanks/healers could make another
 spec and exact raid availability. They are never added to Raid-Helper.
 The old fixed **Add 10-man tank + healer** shortcut has been removed.
 
-Use **1 additional raid** in PUGs after a successful schedule build.
+Use **1 additional Barrow** or **1 additional Hyjal** in PUGs after a successful schedule
+build. Each plans only its own raid (`raid_type` in the worker request). There is no button
+for Onyxia; `calculate()` without a wanted type still compares every raid.
 It replaces the former 10-man-only calculator and separate **Why not another
 10-man?** button.
 
-1. Checks each configured raid type and night using the exact normalized
+1. Checks the chosen raid on each of its event nights using the exact normalized
    signups and existing rosters from the successful run, including existing
    PUGs. An already active 20-man on a night cannot be duplicated.
 2. Allows legal reshuffles while preserving all existing raid counts and
@@ -403,7 +454,7 @@ It replaces the former 10-man-only calculator and separate **Why not another
    minimums and maximums. The new raid must be completely filled (10/10 or 20/20); there is no cap on additional 10-mans when earlier ones
    are full. Only one extra raid is proposed.
 4. Chooses the smallest total number of PUGs across the candidate
-   plans. If equally economical, prefer the larger raid, then less disruption and improved
+   plans. If equally economical, prefer less disruption and improved
    class and melee/ranged balance. The calculator does not optimize the
    full raid/party buff score itself.
 5. Automatically adds only the chosen plan's hypothetical players to
@@ -419,13 +470,13 @@ The calculator is disabled before a successful solve, during runs, and
 when setup differs from the last successful run. A completed solve with
 zero ready raids and a nonempty signup snapshot may calculate PUGs for
 the first viable raid. Each eligible night/type candidate has a 15-second
-search limit (at most four searches, normally up to 60 seconds combined).
+search limit (one search per event night of the chosen raid).
 The minimum is reported as proven only when all competing possibilities
 are resolved, or a zero-PUG plan is found. Nothing is added if no
 feasible plan is found or the operation is cancelled. A zero-PUG plan
 adds nothing and indicates that a legal reshuffle is already possible.
-The standalone "Why not another 10-man?" analysis was removed; **1 additional raid** checks
-both raid sizes and gives an actionable plan. It keeps the stricter "all existing rosters
+The standalone "Why not another 10-man?" analysis was removed; the **1 additional**
+buttons give an actionable plan instead. They keep the stricter "all existing rosters
 must be full" requirement, so a failed search does not rule out schedules that would relax it.
 
 ## Roster editor and comparison
@@ -441,7 +492,7 @@ are visual only: both still count as ranged DPS for scheduling and scoring.
 The cards also show role/spec labels, open seats and
 each night's available bench. The bench is divided into **10-man only**,
 **larger raid only** (labeled with its configured size, currently 20-man),
-and **Both raid sizes**, with a count in each section. Sections combine
+**Onyxia only** and **Both raid sizes**, with a count in each section. Sections combine
 signups for that specific night with the current draft's weekly lockouts.
 For example, a player signed up for both raids Tuesday who is assigned a
 10-man Sunday belongs in Tuesday's **20-man only** section. If all the
@@ -465,6 +516,12 @@ Ctrl and scroll the mouse wheel over the board to zoom. Bench categories
 wrap to fit the visible width at the chosen scale. The score, sidebar and
 other controls retain their normal size; drag-and-drop targets and the
 drag preview follow the scaled cards.
+**Hide bench** beside the zoom removes every night's bench from the board, including its
+drop targets, until it is unticked or the application closes. Move / swap still lists
+the bench, and the roster itself is unaffected.
+Nights without a scheduled raid are left off the board unless **Show nights without raids**
+is ticked (`shown_nights()`, also remembered for the session). A night stays while its raid
+is being edited, even if seats become empty.
 Scroll horizontally and vertically to reach
 other raids; dragging near the board edges scrolls automatically. The old
 tree editor is retained as a backup: right-click **Edit raid rosters…** and
@@ -484,29 +541,42 @@ of the exact signup snapshot from the completed run.
   identifies the character's fallback class/spec and role: use a signed
   profile on the same night if possible, then the same raid type on another
   night, then another signed profile. The unsigned assignment receives no
-  signup-status bonus and uses the neutral unknown Parse Night score.
+  signup-status bonus and uses the score for unknown parses on Parse Night.
   A ! marker on the card and the roster warnings identify it. Both
   sides of a swap are checked, and declining any required confirmation
   leaves the entire draft unchanged. Apply preserves these overrides in
   the edited schedule; Undo and Reset work normally. Rebuilding the schedule
   uses only real signups. Native Raid-Helper publishing still requires a
   valid live signup; use manual pings/image export or have the player sign up.
-- Moves that conflict with another raid assignment prompt for Yes/No.
-  Yes gives the new move priority and removes only the affected players'
-  conflicting assignments. They appear on the original night's bench if
-  no longer assigned that night; a same-night conflict removes the old
-  assignment while keeping the new one. No leaves everything unchanged.
-  Both sides of a swap are checked, and Undo reverses the whole transaction.
-  Actual weekly lockouts, single assignment per night, party/raid capacity,
-  and tank/healer maximums remain enforced. Signup scope can be overridden
-  only in the manual editor with the separate warning above.
-- A confirmed conflict may temporarily leave an earlier 10-man underfilled
-  or another raid otherwise incomplete. These are visible draft warnings;
-  all existing structural and viability rules must be met before Apply.
-- A role shortage or a roster that is not completely full generates a visible warning
-  during editing. Such a temporary draft cannot be applied until it meets
-  the same full-seat and role requirements as the scheduler. A valid roster with a
-  score loss of 40 points or more requires confirmation; smaller losses,
+- **The editor never refuses an edit because of a rostering rule.** `rule_issues()` returns
+  every broken rule with a severity: tank/healer maximum, a role that is not signed
+  or confirmed, the same player in clashing raids, an emptied raid, an unfilled earlier group.
+  `move()` and `change_role()` raise `RuleBroken` when an edit makes one worse, and go through
+  with `allow_rule_break`. All of them stay in the warnings panel. The role list offers every
+  role the class can play (`Player.any_role`, set only by the editor). What still cannot be
+  done: a sixth player in a party, more players than the raid size, the same player twice in one raid, a role the class lacks,
+  and adding or removing raids.
+- Moves that conflict with another raid assignment offer Yes (empty the old seat), No (keep
+  both seats, `keep_conflicts`) and Cancel. For the same raid twice on one night there is only
+  Yes/No, as both seats cannot be kept. Both sides of a swap are checked, and Undo reverses
+  the whole transaction. Automatic scheduling still enforces every rule.
+- **Only complete raids lock their players** (`complete_raids()`: every seat and role minimum).
+  Someone seated in an unfinished raid stays on the available bench for every other raid they
+  signed up for. Placing them there removes the seat in the unfinished raid with no question,
+  including any the removal itself would raise (last raid lead, emptied raid); the status line
+  says so (`RosterEditor.dropped`). A double seat with an unfinished raid only remains when an
+  officer chose to keep both (`tentative_seats()` notices); completing both raids raises the
+  `double` rule.
+- **Score changes** (`MoveList`) shows `RosterEditor.log`, one `(note, change, reasons)` per undo
+  step, leaving out steps that did not change the score. It grows to 14 lines and then scrolls.
+  For swaps, `explain()` compares the `causes` of both `evaluate()` results, which split every
+  point into raid, player or buff. Equal gains and losses of the two players cancel out, and
+  the reasons always add up to the whole change.
+- **Apply** lists `apply_problems()` (unfilled raids and broken rules) and asks; `result()`
+  refuses such a roster unless called with `allow_problems`. A saved team roster records
+  `rules_overridden`, so loading it does not drop those seats. Its `complete` flag stays false,
+  so **Load as schedule** opens it in the editor.
+- A roster with a score loss of 40 points or more requires confirmation; smaller losses,
   unchanged or improved scores apply immediately. New raids are still created
   by running the optimizer.
 - The editor scores each draft using the same existing objective, immediately
@@ -579,6 +649,24 @@ and lockout weeks, including players who did not sign up this week.
 - Edit a preferred label and notes. The roster still displays the current
   signup name. Guild-rank functionality is mothballed: no rank column,
   field, search or scoring. Legacy rank metadata is retained unchanged.
+- Check **Raid lead** for people who can lead. `raid_lead_ids` in the request become
+  `Player.raid_lead`; every running raid with at least one earns `weights.raid_lead` (5,000,
+  above any single player's signup and first-raid points). It is a reward, not a penalty, so a
+  raid without a lead is never less worth running. When any profile has the flag
+  (`raid_leads_in_use`), raids without a lead are named in the editor's warnings, the roster
+  header and the report. In the editor, a move that takes the last lead out of a raid raises
+  `RaidLeadRemoved` and needs confirmation. The flag is per computer, like all profiles: a team
+  roster is judged by the flags of whoever loads it. PUGs cannot be raid leads.
+- **Automatic raid leads** (`app/raid_leads.py`). Each entry of `event_sources` gets `leaders`:
+  "posted" from `leaderId`/`leaderName` and `creator`, "named" from `coLeaders` and from the
+  title and description (a leader label followed by names or mentions, or a name followed by
+  "(RL)", "is leading" and so on). Written names must match someone signed up that week and
+  be unambiguous. Tank, healer, loot and similar leads do not count. The worker counts them in the
+  same build; `install_result` then ticks the profiles (`mark_raid_leads`) and stores the
+  reason. A change by an officer sets `raid_lead_by_officer`, which is never overridden
+  (`not_raid_lead_ids` in the request). Only people with a profile are ticked. The shapes of
+  `creator` and `coLeaders` are undocumented here, so IDs, names, records and lists all work.
+  The report's event lines say who was found.
 - Check **Low roster priority** on the selected profile and save. The flag
   is off by default, including existing profiles. It waives that player's
   at-least-one-raid bonus (`everyone_placed`, normally 1,000 configurable
@@ -862,8 +950,8 @@ offline tests with simulated API results. The user has also reported
 successful live report import and parse refresh; this is not a fresh
 independent authenticated verification of every query path.
 
-Queries target Barrow Deeps (WCL zone 3003, 10-player) or Hyjal Summit
-(zone 3002, 20-player), with signed specialization and role filters, using
+Queries target Barrow Deeps (WCL zone 3003, 10-player), Hyjal Summit
+(zone 3002, 20-player) or Onyxia (zone 3001, always the 40-player ranking), with signed specialization and role filters, using
 HPS for healers and DPS for other roles. Feral tank maps to WCL Guardian.
 Both median and best performance averages are retained; the median is
 shown first as a potential consistency measure. A tank DPS parse alone
@@ -889,9 +977,9 @@ uses saved values only when explicitly enabled.
 
 On Setup, after profiles have saved scores from Part A, enable **Build one
 high-performance raid using saved Warcraft Logs parses** in the Parse Night
-section. Choose Tuesday or Sunday and Barrow Deeps or Hyjal Summit. For
-Barrow Deeps, the designated roster is Raid 1; additional rosters get no
-parse weighting. Parse Night starts disabled. The GUI defaults to Tuesday
+section. Choose the raid, and the night if it runs more than once (default: the first). For
+Barrow Deeps and Onyxia splits, the designated roster is Raid 1; additional rosters get no
+parse weighting. Parse Night starts disabled. The GUI defaults to
 Hyjal, median parse average, and 10 points per percentile (adjustable
 from 1 to 1,000). Best average is also selectable. Change the metric and
 points per percentile in Settings → Parse Night settings. Click **Build raid schedule**.
@@ -912,7 +1000,7 @@ guarantee of the globally maximum possible raid count.
 Score = percentile × points per percentile (rounded to the nearest
 integer). At weight 10, a 90 parse gives 900 points and a 30 parse gives
 300 points. Missing/no-log records, unmatched signed characters or
-offspec assignments use a neutral 50, not zero. A known zero remains
+offspec assignments use a low 30 (`raid_parse.UNKNOWN`), not zero. A known zero remains
 zero. Percentiles are compared across signed specifications; healing
 uses HPS, tanks/DPS use DPS. These scores are not a guarantee of tank
 survivability, healing quality, or future performance. No data for other
@@ -960,6 +1048,9 @@ of which signed-up characters they use.
   raid buff). This is a total allowance across the whole schedule; each raid's
   raid-wide buff score is also protected by that same bound. Set the allowance
   to zero for strict score preservation. No original scoring weights changed.
+- A raid also keeps every important raid-wide buff it had (weight 2 or more in
+  `buffs.json`), unless a different raid gains a buff it lacked; each loss needs its own gain
+  (`protect_important_buffs()`). The score allowance still applies to such a trade.
 - A time-limited search may not satisfy every preference. The prior roster is
   retained if no acceptable improvement is found, and the full report shows
   each pair's shared raids, relationship score and the composition-score change.
@@ -972,6 +1063,14 @@ of which signed-up characters they use.
 ### 13. Discord roster export
 
 From **Raid rosters**, select **Discord export…** after building a schedule.
+With two or more raids, the list ends with **All raids · image only**:
+`render_all_rosters()` places every scheduled raid's card in one image, in as many columns
+as come closest to 4:3. It has no message or pings. After the raids come two cards from
+`left_out()`: people with a signup (tentative and bench included, tagged) and no seat in any
+raid, and profiles with a parse on file (`score.status == "ok"`, any raid) that appear in none of the week's signups (an absence on any raid counts as an answer).
+Nothing else computes these lists and they are not saved. The entry also appears for a single
+raid when there is someone to list. WCL characters without a Discord link have no stored
+parse and are not listed.
 The dialog includes each active raid and its actual five-player groups,
 including manually edited rosters. Select a raid or navigate with
 Previous/Next. **Copy message** copies only the rostered players' verified
@@ -1048,6 +1147,8 @@ and the event bench count.
   but is in no raid on any night, alphabetical, with signup status and raid size. Someone
   rostered anywhere that week is excluded. Tentative signups are ignored: a player who was
   only tentative is not listed, and one with other signups is shown by those.
+- **Onyxia: unrostered players** (weeks with Onyxia): signed up for Onyxia but not in it. The
+  other two entries ignore Onyxia.
 - **Players in only one raid:** everyone rostered in exactly one raid that week, with that
   raid and date.
 - Older exports have no party or spec metadata and show a flat roster. Unverified identities
@@ -1056,7 +1157,7 @@ and the event bench count.
 
 #### Bench rotation across weeks
 
-On **Setup**, check **Use bench rotation** (on by default) to apply all
+On **Setup**, check **Use bench rotation** (off by default) to apply all
 three rotation preferences. Uncheck it to ignore attendance history and
 award no bench-rotation points for the next schedule. The stored weights in
 Settings, saved weekly history and regular participation bonuses are unchanged.
@@ -1066,13 +1167,14 @@ to an existing schedule; the manual editor uses the original run's choice.
 
 The optimizer uses the saved history from **strictly earlier Tuesday lockout
 weeks**, never the target week or later weeks. Under **Settings → Scoring
-weights**, there are three independent weights (default 40 each):
+weights**, there are four independent weights (default 40 each):
 
 - **Bench rotation — Barrow Deeps:** multiply the weight by the player's
   consecutive missed eligible Barrow Deeps opportunities; award it when
   they receive Barrow Deeps.
 - **Bench rotation — Hyjal Summit:** the equivalent independent Hyjal weight.
-- **Bench rotation — both raids:** award an additional bonus when a player
+- **Bench rotation — Onyxia:** the same for Onyxia, on its own streak.
+- **Bench rotation — both raids:** (Barrow Deeps and Hyjal Summit) award an additional bonus when a player
   receives both raid types after receiving zero or one raid in prior weeks
   where they could have attended one of each on distinct nights. Either
   outcome counts as one missed combined opportunity.
@@ -1136,8 +1238,10 @@ Barrow Deeps rosters are combined into named five-player groups
    `RAID_HELPER_API_KEY`. Do not paste the key into chat or share it.
    It is not saved to config, profiles, local drafts, or packages.
 2. Build a successful schedule from actual Raid-Helper events. Preview the
-   selected original event, and confirm the destination channel ID (defaults
-   to the original signup channel; can be changed to your test channel).
+   selected original event, and confirm the destination channel (defaults
+   to the original signup channel; can be changed to your test channel). Channels
+   are shown by name when Raid-Helper gave one, else by ID. The box accepts the name of any
+   of the week's signup channels or any numeric channel ID; the ID is what is sent.
 3. Click **Check / refresh**. Read-only GET requests fetch the event and
    its native comp by the source event ID. The app checks that players
    have verified Discord identities, still have same-class signed
@@ -1386,7 +1490,9 @@ signups snapshot for reference.
 that holds the window it came from, centred over it and kept fully on that monitor,
 so moving the application to a second monitor moves its pop-ups too. The monitor is
 detected through Windows; on other systems the windows are centred over their owner
-within the screen. Standard message boxes and file pickers name their owner window
+within the screen. The report windows (Player schedule, Signup warnings, Full report,
+comparison) are created once and reused, so `show_window()` places them again each time
+they are opened. Standard message boxes and file pickers name their owner window
 and follow it. The roster editor's **Maximize window** button fills the usable area of
 its monitor (everything except the taskbar) rather than using Windows' own maximized
 state, which could draw over the taskbar and hide the bottom row of buttons.
@@ -1491,6 +1597,31 @@ behind each decision.
 
 | When | Change | Why |
 | --- | --- | --- |
+| Dec 25 | Parties group tanks with melee and healers with ranged (replaces the preference for mixed parties). Devotion Aura only counts for tanks. | Requested. |
+| Dec 25 | A seat on a tentative signup does not earn the first-raid bonus, so tentative players are the last fillers. | Requested. |
+| Dec 25 | Onyxia (not splits) can run with 35 players; its empty seats are shown everywhere. Its DPS minimum drops from 30 to 25 to allow that. | Requested. |
+| Dec 25 | Parse Night counts players without a parse as a 30 instead of a neutral 50. | Requested. |
+| Dec 25 | Relationship preferences cannot cost a raid an important buff unless another raid gains one. | Requested. |
+| Dec 25 | The both-raids bonus only goes to players who missed getting both last time, by the bench rotation history. | Requested. |
+| Dec 25 | An absence on any raid counts as signing up for the "Did not sign up" list. | Requested. |
+| Dec 25 | Swaps in the score change list say why the score changed. | Requested. |
+| Dec 25 | The roster editor keeps a list of moves and their score changes. | Requested. |
+| Dec 25 | All-raids image lists who was not rostered and who has a parse but did not sign up. Placing someone from an unfinished raid removes them from it. | Requested. |
+| Dec 25 | Raid size is a hard limit in the editor again; unfinished raids no longer cause lockout conflicts. | Requested. |
+| Dec 25 | The roster editor no longer refuses changes that break a rostering rule, including Apply; it warns and asks. A clashing player can keep both seats. | Requested. |
+| Dec 25 | Whoever posted a signup, or is named in it as a leader, is marked as a raid lead automatically. | Requested. |
+| Dec 25 | **Raid lead** flag on player profiles; at least one per raid is a high scoring priority, with a warning when an edit removes the last one. | Requested. |
+| Dec 25 | Summary cards: **Players signed up** and **Players rostered in 1 / 2 / 3 raids** replace Players placed and Both raids. Counted in `raid_reporting.py`: unique signed-up people without PUGs; seats per player over all scheduled raids, Onyxia and PUGs included. | Requested. |
+| Dec 25 | **Find this week's raids** (Setup): lists the server's Raid-Helper events for a raid week and fills in the signup sources. Shown, switched off. | Saves collecting links by hand; waits for a test with a real key. |
+| Dec 25 | Raid-Helper publishing shows channel names instead of numeric IDs when known. | Requested. |
+| Dec 25 | Discord export: **All raids · image only**, one image of every roster without pings. | Requested. |
+| Dec 25 | Roster editor: nights without a scheduled raid are hidden, with a checkbox to show them. | Requested. |
+| Dec 25 | **Use bench rotation** is off by default. | Requested. |
+| Dec 24 | **1 additional raid** split into Barrow and Hyjal buttons. | Officers choose which raid to add. |
+| Dec 24 | Roster editor: **Hide bench** checkbox. | Requested: see more raids at once. |
+| Dec 24 | Report windows open on the application's current monitor. | They kept the position they got at startup, on the main monitor. |
+| Dec 24 | **Any day, one or two nights:** every raid can be on any weekday, up to 14 events; a raid takes two nights only when its title says so. | Raids are now one night by default and no longer tied to Tuesday and Sunday. |
+| Dec 24 | **Onyxia:** 40-player raid, optional splits, no lockout against other raids unless they start together, own parses, own attendance and rotation. Any day of the raid week. | Officers run Onyxia alongside the normal raids and want its attendance kept apart. |
 | Dec 24 | Code review fixes: PUGs travel with a shared roster (matched by name and class); a failed or cancelled signup load no longer continues with older signups; the main window keeps updating after an unexpected error; a team roster loads even when newer signups could open another raid; a mistyped GitHub branch is reported; **Players in only one raid** goes by Discord ID; edited team rosters are labelled as edited. | Each was reproduced before it was fixed and has a regression test. |
 | Dec 24 | Team files are read and written off the window's thread, and rosters already read are not downloaded again. Unexpected errors go to `data/error_log.txt`. | A slow connection froze the window; the windowed program had nowhere to report errors. |
 | Dec 24 | Removed command-line mode (`raid_builder.py` is a module only), CSV signups and the leftovers of partly filled raids. | Unused, or unreachable, code. CSV and demo sections in an old profile file are still carried through saves untouched. |
@@ -1524,6 +1655,11 @@ for discussion.
 
 ### Open now
 
+- [ ] **Try "Find this week's raids" with a real server key.** The button on Setup is shown
+  but disabled. Set `raid_helper.find_raids_enabled` to `true` in `config/config.json` to
+  use it. Check the server list request (`GET /api/v4/servers/<id>/events`, `Page` header),
+  which was written from other projects' descriptions because Raid-Helper's own
+  documentation could not be opened, then switch it on by default and add it to `README.md`.
 - [ ] **Application close with popups open.** Review modal grabs and the main-window X
   handler; allow graceful exit while protecting unsaved edits.
 - [ ] **Build and test the Windows `.exe`** (`Build_Windows_EXE.bat` or the GitHub
@@ -1644,6 +1780,10 @@ for discussion.
   older snapshots show a flat roster. Untracked seats show aggregate counts
   only. Refresh reloads local history, with no WCL requests or changes to
   attendance records.
+- [ ] **Possible: "Did not sign up" in attendance history.** Save the Discord export's list of
+  players with a parse on file and no signup (`left_out()` in `app/raid_discord.py`) in the
+  week's attendance snapshot, and show it as an entry in the Raid Nights menu, so officers can
+  see who keeps skipping. Today the list is only worked out in the export and not saved.
 - [ ] **WCL attendance verification (pinned/deferred).** Add a manual Verify
   attendance with WCL action to the attendance history viewer. Retrieve
   selected-week guild raid reports, match confirmed WCL character links to
@@ -1755,6 +1895,11 @@ for discussion.
 | app/raid_gui_worker.py | Background schedule and recruitment execution, JSON result serialization, self-test. |
 | app/raid_gui_layout.py | Screen-fitting window sizes, monitor-aware placement, work-area fill, scrollable forms and wrapping action bars. |
 | app/raid_solver_settings.py | Shared platform-aware CPU worker selection. |
+| app/raid_helper_find.py | Finds a week's events through Raid-Helper's server list; key and server ID in plain text in `data/raid_helper_settings.json`. |
+| app/raid_helper_find_ui.py | Window for it: week, key, checklist of events. |
+| app/raid_choice_ui.py | Window asking which raid an unclear event is for. |
+| app/raid_leads.py | Finds who posted a signup and who its text names as a leader. |
+| app/raid_types.py | How raid types relate: Onyxia's rules and splits, conflicts, repeats, core versus separate raids. |
 | app/raid_viability.py | Exact role-aware activation, minimum signed-role changes and incomplete-roster drafts. |
 | app/raid_signup_profiles.py | Hunter spec normalization, role aliases and signup defaults. |
 | app/raid_recruitment.py | Minimum-PUG optimization across both raid sizes. |
@@ -1788,7 +1933,7 @@ for discussion.
 ## Verification
 
 ```sh
-xvfb-run -a python -m unittest -v tests.test_raid_builder     # 282 tests
+xvfb-run -a python -m unittest -v tests.test_raid_builder     # 359 tests
 python -m ruff check --config tools/ruff.toml app tests
 python -m ruff format --check --config tools/ruff.toml app tests
 ```

@@ -6,6 +6,7 @@ from tkinter import ttk
 
 import raid_attendance as attendance
 from raid_attendance_view import (
+    separate_raids,
     visible_weeks,
     week_label,
     week_raids,
@@ -13,6 +14,7 @@ from raid_attendance_view import (
     week_unrostered,
 )
 from raid_gui_layout import fit_window, scroll_tree, wrap_label
+from raid_types import is_separate, kind_label
 
 
 class AttendanceDialog:
@@ -153,7 +155,16 @@ class AttendanceDialog:
                 values=(f"{raid['rostered_count']}/{raid['size']}", len(raid["bench"])),
             )
             self.items[item] = raid
-        if raids:
+        week = self.weeks[index]
+        for kind in separate_raids(self.history, week):
+            name = kind_label(kind)
+            item = self.raids.insert("", "end", text=f"{name}: unrostered players", values=("", ""))
+            self.items[item] = {
+                "kind": "unrostered",
+                "players": week_unrostered(self.history, week, separate=kind),
+                "raid": name,
+            }
+        if any(not is_separate(r["raid_type"]) for r in raids):
             item = self.raids.insert("", "end", text="Unrostered players", values=("", ""))
             self.items[item] = {"kind": "unrostered", "players": unrostered}
             item = self.raids.insert("", "end", text="Players in only one raid", values=("", ""))
@@ -188,11 +199,15 @@ class AttendanceDialog:
             return
         if raid.get("kind") == "unrostered":
             people = raid["players"]
-            self.detail.set("Unrostered players")
+            only = raid.get("raid")
+            self.detail.set(f"{only}: unrostered players" if only else "Unrostered players")
             self.counts.set(
-                f"{len(people)} signed up this week but not in any raid"
+                f"{len(people)} signed up"
+                + (f" for {only} but not in it" if only else " this week but not in any raid")
                 if people
-                else "Everyone who signed up this week is rostered"
+                else "Everyone who signed up"
+                + (f" for {only}" if only else " this week")
+                + " is rostered"
             )
             for person in people:
                 detail = person["status"].title()

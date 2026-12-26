@@ -86,6 +86,9 @@ def _new_profile(name):
         "observed": [],
         "confirmed": {},
         "low_priority": False,
+        "raid_lead": False,
+        "raid_lead_by_officer": False,  # an officer's choice is never changed automatically
+        "raid_lead_reason": "",
         "wcl_records": [],
     }
 
@@ -136,6 +139,11 @@ class ProfileStore:
                     validate_offspecs(p.get("confirmed", {}))
                     if not isinstance(p.get("low_priority", False), bool):
                         raise ValueError("Invalid low roster priority flag.")
+                    if not all(
+                        isinstance(p.get(k, False), bool)
+                        for k in ("raid_lead", "raid_lead_by_officer")
+                    ) or not isinstance(p.get("raid_lead_reason", ""), str):
+                        raise ValueError("Invalid raid lead flag.")
                     defaults = _new_profile(uid)
                     defaults.update(p)
                     defaults["wcl_records"] = validate_records(defaults["wcl_records"])
@@ -243,7 +251,18 @@ class ProfileStore:
                 self.data = before
                 raise
 
-    def update(self, source, uid, *, label, notes, confirmed, low_priority=None, rank=None):
+    def update(
+        self,
+        source,
+        uid,
+        *,
+        label,
+        notes,
+        confirmed,
+        low_priority=None,
+        raid_lead=None,
+        rank=None,
+    ):
         require_active_source(source)
         new = deepcopy(self.data[source][uid])
         new.update(
@@ -260,6 +279,11 @@ class ProfileStore:
             if not isinstance(low_priority, bool):
                 raise ValueError("Invalid low roster priority flag.")
             new["low_priority"] = low_priority
+        if raid_lead is not None:
+            if not isinstance(raid_lead, bool):
+                raise ValueError("Invalid raid lead flag.")
+            if raid_lead != new["raid_lead"]:
+                new.update(raid_lead=raid_lead, raid_lead_by_officer=True, raid_lead_reason="")
         old = self.data[source][uid]
         self.data[source][uid] = new
         try:
@@ -420,6 +444,41 @@ class ProfileStore:
         require_active_source(source)
         return sorted(uid for uid, p in self.data[source].items() if p.get("low_priority", False))
 
+    def raid_lead_ids(self, source):
+        """The people marked as raid leads, whatever character they sign up with."""
+        require_active_source(source)
+        return sorted(uid for uid, p in self.data[source].items() if p.get("raid_lead", False))
+
+    def not_raid_lead_ids(self, source):
+        """The people an officer unticked, so a signup does not make them a raid lead."""
+        require_active_source(source)
+        return sorted(
+            uid
+            for uid, p in self.data[source].items()
+            if p.get("raid_lead_by_officer") and not p.get("raid_lead")
+        )
+
+    def mark_raid_leads(self, source, reasons):
+        """Tick raid lead for {user ID: reason}; returns the IDs that are new."""
+        require_active_source(source)
+        marked = [
+            uid
+            for uid in sorted(reasons)
+            if (p := self.data[source].get(uid))
+            and not p["raid_lead"]
+            and not p["raid_lead_by_officer"]
+        ]
+        for uid in marked:
+            self.data[source][uid].update(raid_lead=True, raid_lead_reason=reasons[uid])
+        if marked:
+            try:
+                self.save()
+            except Exception:
+                for uid in marked:
+                    self.data[source][uid].update(raid_lead=False, raid_lead_reason="")
+                raise
+        return marked
+
     def overrides(self, source):
         require_active_source(source)
         return {
@@ -437,7 +496,7 @@ def restrict_overrides(rows, source, mapping):
     return {uid: validate_offspecs(specs) for uid, specs in mapping.items() if uid in ids}
 
 
-def restrict_low_priority(rows, source, ids):
+def restrict_flagged(rows, source, ids):
     """Do not inherit flags through fallback names or hypothetical recruits."""
     eligible = {eligible_identity(row, source) for row in rows}
     return sorted(set(ids or ()) & (eligible - {None}))

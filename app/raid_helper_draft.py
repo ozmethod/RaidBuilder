@@ -116,13 +116,21 @@ def drafts(result):
     return output
 
 
+def channel_label(event):
+    """'#channel-name' of a source event, its numeric ID if the name is unknown, or ''."""
+    if not event.get("channel_id"):
+        return ""
+    name = event.get("channel_name")
+    return f"#{name}" if name else event["channel_id"]
+
+
 def preview_text(draft):
     event = draft["source_event"]
     lines = [
         f"{draft['night']} — {draft['title']}",
         f"{draft['raid_count']} raid(s) · {draft['group_count']} groups · {draft['player_count']} players",
         f"Source event: {event.get('event_id') or 'Not available'}",
-        f"Source channel: {event.get('channel_id') or 'Not available'}",
+        f"Source channel: {channel_label(event) or 'Not available'}",
         "Planned announcement: ping rostered players and allow Confirm / Cancel.",
         "",
     ]

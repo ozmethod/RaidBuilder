@@ -5,18 +5,31 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from raid_discord import discord_ids, messages, render_roster_image, roster_image
+from player_profiles import SOURCE
+from raid_discord import (
+    discord_ids,
+    left_out,
+    messages,
+    render_all_rosters,
+    render_roster_image,
+    roster_image,
+)
 from raid_gui_layout import fit_window, pin_footer, wrap_label
 from raid_image_clipboard import copy_image
+
+ALL_RAIDS = "all"  # stands for a raid's index in the drop-down's items
 
 
 class DiscordExportDialog:
     def __init__(self, app, selected=None):
         self.app = app
         self.result = app.result
-        self.raids = [(i, r) for i, r in enumerate(self.result["rosters"]) if not r["cancelled"]]
+        self.raids = [(i, r) for i, r in enumerate(self.result["rosters"]) if r["members"]]
         if not self.raids:
             return
+        store = getattr(app, "profile_store", None)
+        profiles = store.data[SOURCE] if store else {}
+        self.missing = left_out(self.result, profiles)
         self.window = tk.Toplevel(app.root)
         self.window.title("Discord roster export")
         fit_window(self.window, (1240, 800), (820, 520))
@@ -115,6 +128,9 @@ class DiscordExportDialog:
                     f"{r['night']} · {r['name']}"
                     + (f" (message {j + 1}/{len(parts)})" if len(parts) > 1 else "")
                 )
+        if len(self.raids) > 1 or any(self.missing):
+            self.items.append((ALL_RAIDS, None, ""))
+            labels.append("All raids · image only")
         self.combo.configure(values=labels)
         preferred = next((j for j, (i, r, p) in enumerate(self.items) if i == self.selected), 0)
         self.combo.current(old if 0 <= old < len(self.items) else preferred)
@@ -135,13 +151,26 @@ class DiscordExportDialog:
             self.full_image = None
             self.image_error = ""
             try:
-                self.full_image = render_roster_image(r, self.week_label())
+                self.full_image = (
+                    render_all_rosters([r for _, r in self.raids], self.week_label(), self.missing)
+                    if raid_index == ALL_RAIDS
+                    else render_roster_image(r, self.week_label())
+                )
             except (OSError, ValueError, ImportError) as e:
                 self.image_error = str(e)
         self.copy_image_button.configure(
             state="normal" if self.full_image is not None else "disabled"
         )
         self.fit_preview()
+        if raid_index == ALL_RAIDS:
+            self.copy_message_button.configure(state="disabled")
+            unrostered, no_signup = map(len, self.missing)
+            self.status.set(
+                "All raids in one image, without pings. Select a raid for its pings. "
+                f"Signed up but not rostered: {unrostered}. "
+                f"Parse on file but no signup: {no_signup}."
+            )
+            return
         ids = discord_ids(self.result)
         missing = sum(p["player_id"] not in ids for p in r["members"])
         self.copy_message_button.configure(state="normal" if part else "disabled")
@@ -201,7 +230,9 @@ class DiscordExportDialog:
             )
             return
         self.status.set(
-            "Full-resolution raid image copied. Paste into Discord. Copy message separately for pings."
+            "Image of all raids copied. Paste into Discord."
+            if self.image_key == ALL_RAIDS
+            else "Full-resolution raid image copied. Paste into Discord. Copy message separately for pings."
         )
 
     def step(self, delta):
@@ -258,8 +289,10 @@ class DiscordExportDialog:
         )
 
     def save_image(self):
-        _, r, _ = self.current()
-        stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", r["night"] + "_" + r["name"]).strip("_")
+        raid_index, r, _ = self.current()
+        everything = raid_index == ALL_RAIDS
+        title = "All_raids" if everything else r["night"] + "_" + r["name"]
+        stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")
         path = filedialog.asksaveasfilename(
             parent=self.window,
             defaultextension=".png",
@@ -269,8 +302,16 @@ class DiscordExportDialog:
         if not path:
             return
         try:
-            roster_image(r, path, self.week_label())
+            if everything:
+                raids = [raid for _, raid in self.raids]
+                render_all_rosters(raids, self.week_label(), self.missing).save(path, format="PNG")
+            else:
+                roster_image(r, path, self.week_label())
         except (OSError, ValueError, ImportError) as e:
             messagebox.showerror("Could not export roster image", str(e), parent=self.window)
             return
-        self.status.set("Raid image saved. Attach it in Discord and paste the message separately.")
+        self.status.set(
+            "Image of all raids saved. Attach it in Discord."
+            if everything
+            else "Raid image saved. Attach it in Discord and paste the message separately."
+        )

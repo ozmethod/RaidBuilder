@@ -39,6 +39,7 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import raid_types
 import raid_viability as viability
 from raid_attendance import scheduled_week
 from raid_paths import DATA_DIR
@@ -565,6 +566,9 @@ def event_summary(sources):
             "event_id": str(src.get("event_id", "")),
             "title": str(src.get("title", "")),
             "date": str(src.get("date", "")),
+            **({"start": src["start"]} if isinstance(src.get("start"), int) else {}),
+            **({"later_nights": src["later_nights"]} if src.get("later_nights") else {}),
+            **({"leaders": src["leaders"]} if src.get("leaders") else {}),
         }
         for key, src in sorted(sources.items())
     }
@@ -635,6 +639,11 @@ def build_proposal(editor, author, note="", parent=None, now=None):
         "score": int(editor.current["score"]),
         "warnings": [str(w) for w in editor.current.get("warnings", [])][:25],
         "roster": roster_entries(editor),
+        "onyxia_split": raid_types.onyxia_split(editor.cfg),
+        # Rules the author knowingly broke in the editor; loading must not undo them.
+        "rules_overridden": bool(
+            editor.rule_issues(editor.layout) or editor.tentative_seats(editor.layout)
+        ),
         "unsigned_overrides": [
             list(item) for item in sorted(editor.unsigned_assignments(editor.layout))
         ],
@@ -684,6 +693,14 @@ def validate_proposal(doc, label="This proposal"):
     parse_time(doc.get("created_at"))
     if not need(doc, "author", str, label).strip():
         raise TeamError(f"{label} has no author.")
+    split = doc.get("onyxia_split")
+    if split is not None:
+        try:
+            if type(split) is not int:
+                raise ValueError
+            raid_types.split_size(split)
+        except ValueError:
+            raise TeamError(f"{label} has an invalid Onyxia split size.") from None
     roster = need(doc, "roster", list, label)
     for e in roster:
         if not isinstance(e, dict):
@@ -998,7 +1015,7 @@ def raid_label(cfg, key):
     """'Tuesday Barrow Deeps' (plus ' #2' for a second run) for a (night, raid type, run) key."""
     night, raid_type, run = key
     name = cfg["raids"].get(raid_type, {}).get("name", raid_type)
-    return f"{cfg['nights'].get(night, night)} {name}" + (f" #{run}" if run > 1 else "")
+    return f"{raid_types.night_name(cfg, night)} {name}" + (f" #{run}" if run > 1 else "")
 
 
 def seat_map(doc):
@@ -1094,6 +1111,8 @@ def diff_rosters(before, after, cfg):
         if not now:
             continue  # the raid is not run in the "to" roster, so it has no seats to fill
         size = cfg["raids"].get(raid[1], {}).get("size", group * len(now))
+        if raid_types.is_separate(raid[1]):
+            size = raid_types.onyxia_rules(after.get("onyxia_split"))["size"]
         for party in range(1, -(-size // group) + 1):
             capacity = min(group, size - (party - 1) * group)
             vacant = capacity - now.get(party, 0)
@@ -1137,8 +1156,9 @@ def proposal_structure(editor, doc):
     """Open raids and empty parties the proposal needs, mapped onto this editor's raids."""
     active = set()
     for e in doc["roster"]:
-        if e["night"] not in editor.cfg["nights"]:
+        if e["night"] not in {*editor.cfg["nights"], *raid_types.night_keys(editor.cfg)}:
             raise TeamError(f"The proposal uses an unknown night ({e['night']}).")
+        editor.add_night(e["night"])
         rids = editor.by_type.get(e["raid_type"])
         if not rids or e["run"] > len(rids):
             name = editor.cfg["raids"].get(e["raid_type"], {}).get("name", e["raid_type"])
@@ -1152,6 +1172,22 @@ def proposal_structure(editor, doc):
         for g in range(-(-editor.instances[rid]["size"] // editor.gsize)):
             layout[n, rid, g] = []
     return layout, active
+
+
+def with_onyxia(result, request, doc):
+    """(result, request) set up for the way the proposal runs Onyxia: whole or as splits.
+
+    Seats in another size of Onyxia do not carry over, so the current ones are cleared.
+    """
+    split = doc.get("onyxia_split")
+    if (
+        not any(raid_types.is_separate(e["raid_type"]) for e in doc["roster"])
+        or raid_types.onyxia_split(request["config"]) == split
+    ):
+        return result, request
+    cfg = raid_types.with_onyxia(request["config"], split)
+    rosters = [r for r in result["rosters"] if not raid_types.is_separate(r["raid_type"])]
+    return {**result, "rosters": rosters}, {**request, "config": cfg}
 
 
 def with_pugs(result, request, doc):
@@ -1262,7 +1298,12 @@ def import_proposal(editor, doc, name=None):
             trial = deepcopy(layout)
             trial[party].append((pid, e["role"]))
             try:
-                editor.validate(trial, allow_draft=True, approved_unsigned=allowed)
+                editor.validate(
+                    trial,
+                    rules=not doc.get("rules_overridden"),
+                    allow_draft=True,
+                    approved_unsigned=allowed,
+                )
             except ValueError as exc:
                 notes.append(f"{who}: {str(exc).rstrip('.')}; seat in {where} left open.")
                 continue
@@ -1275,7 +1316,7 @@ def import_proposal(editor, doc, name=None):
         editor.adopt(layout, active)
     else:
         editor.accept_unopened(layout)
-        editor.commit(layout, allow_draft=True, approved_unsigned=allowed)
+        editor.commit(layout, approved_unsigned=allowed, note="Loaded a team roster")
     editor.team_parent = name
     return {
         "placed": placed,

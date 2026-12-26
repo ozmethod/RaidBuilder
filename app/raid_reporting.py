@@ -2,6 +2,8 @@
 
 from collections import Counter, defaultdict
 
+from raid_types import base_name, clash, is_separate
+
 ROLES = ("tank", "healer", "dps")
 
 
@@ -38,6 +40,23 @@ def shortages(raid):
     )
 
 
+def open_seats(raid):
+    """{party number: empty seats} of a scheduled raid, including parties nobody is in."""
+    left = max(0, raid["size"] - len(raid["members"]))
+    filled = {g["number"]: len(g["members"]) for g in raid.get("groups", [])}
+    seats = {}
+    for party in range(1, -(-raid["size"] // 5) + 1):
+        seats[party] = min(left, max(0, 5 - filled.get(party, 0)))
+        left -= seats[party]
+    return {party: count for party, count in seats.items() if count}
+
+
+def empty_text(raid):
+    """'4 empty seats', or '' for a full raid."""
+    count = max(0, raid["size"] - len(raid["members"]))
+    return f"{count} empty seat{'s' * (count != 1)}" if count else ""
+
+
 def roster_state(raid):
     if raid.get("incomplete"):
         missing = shortages(raid)
@@ -54,7 +73,35 @@ def roster_state(raid):
     return (
         f"{len(raid['members'])}/{raid['size']} seats "
         f"({roles['tank']} tanks, {roles['healer']} healers, {roles['dps']} DPS)"
+        + (f", {empty_text(raid)}" if empty_text(raid) else "")
     )
+
+
+def lead_text(result, raid):
+    """'Raid lead: Ana', 'No raid lead', or '' while nobody is marked as a raid lead."""
+    names = [m["name"] for m in raid["members"] if m.get("raid_lead")]
+    if names:
+        return ("Raid leads: " if len(names) > 1 else "Raid lead: ") + ", ".join(names)
+    return "No raid lead" if result.get("raid_leads_in_use") else ""
+
+
+def players_signed_up(result):
+    """How many different people signed up for any raid this week. PUGs did not sign up."""
+    pugs = {
+        row.get("player")
+        for row in result.get("planning_rows", [])
+        if row.get("hypothetical") == "yes"
+    }
+    return len({p["player_id"] for p in result.get("players", []) if p.get("signups")} - pugs)
+
+
+def players_by_raid_count(result):
+    """How many rostered players are in exactly 1, 2 and 3 of the scheduled raids.
+
+    Three is the most: each player gets each raid (Barrow, Hyjal, Onyxia) once a week.
+    """
+    counts = Counter(len(seats) for seats in assignments(result).values())
+    return [counts[n] for n in (1, 2, 3)]
 
 
 def metrics(result):
@@ -93,10 +140,20 @@ def metrics(result):
     }
 
 
+def separate_counts(result):
+    """{raid name: (players in it, players who signed up)} for raids tracked on their own."""
+    counts = {}
+    for t, rc in result.get("raid_rules", {}).items():
+        people = [p["separate"][t] for p in result.get("players", []) if t in p.get("separate", {})]
+        if is_separate(t) and people:
+            counts[base_name(rc)] = (sum(people), len(people))
+    return counts
+
+
 def missed_raid_explanations(result, person, placed):
     """Explain observed constraints, not counterfactual solver decisions."""
     own = placed.get(person["player_id"], [])
-    by_night = {r["night_key"]: r for r, _, _ in own}
+    rules = {"clashes": result.get("clashes", [])}
     # Alternate nights for a completed raid type are not missed attendance.
     completed_types = {r["raid_type"] for r, _, _ in own}
     lines = []
@@ -107,8 +164,12 @@ def missed_raid_explanations(result, person, placed):
         name = result.get("raid_rules", {}).get(t, {}).get("name", t)
         label = f"{result.get('night_names', {}).get(n, n)} — {name}"
         candidates = [r for r in active_raids(result) if (r["night_key"], r["raid_type"]) == (n, t)]
-        if n in by_night:
-            reason = f"Already scheduled for {by_night[n]['name']} that night."
+        same_night = next(
+            (r for r, _, _ in own if clash(rules, n, t, r["night_key"], r["raid_type"])),
+            None,
+        )
+        if same_night:
+            reason = f"Already scheduled for {same_night['name']} that night."
         elif not candidates:
             reason = "No running raid of this type on that night."
         else:
@@ -190,12 +251,15 @@ def explanation_lines(result):
         own = placed.get(p["player_id"], [])
         # A player who received at least one raid and could not legally
         # receive both types met their weekly attendance opportunity.
-        if not p["eligible"] or (p["placed"] and (p["both"] or not p["both_possible"])):
+        # Onyxia is judged on its own.
+        met_core = not p["eligible"] or (p["placed"] and (p["both"] or not p["both_possible"]))
+        if met_core and all(p.get("separate", {}).values()):
             continue
         lines.append(f"{p['name']} — {assignment_text(own)}")
         lines.extend(f"  • {reason}" for reason in missed_raid_explanations(result, p, placed))
     return lines or [
         "Every eligible player received at least one raid, and everyone eligible for both types received both."
+        + (" Everyone who signed up for Onyxia is in it." if separate_counts(result) else "")
     ]
 
 
@@ -204,8 +268,9 @@ def readable_report(result):
     lines = [
         "WEEK AT A GLANCE",
         f"{totals['Raids running']} raids running • {totals['Filled seats']}/{totals['Seats in running raids']} seats filled",
-        f"{totals['Different players placed']}/{totals['Eligible players']} eligible players rostered",
+        f"{totals['Different players placed']}/{totals['Eligible players']} eligible players rostered in Barrow Deeps or Hyjal Summit",
         f"{totals['Players with both raid types']}/{totals['Players eligible for both types on different nights']} players received both raid types",
+        *[f"{got}/{of} players in {name}" for name, (got, of) in separate_counts(result).items()],
         f"{totals['Tanks assigned']} tanks • {totals['Healers assigned']} healers • {totals['DPS assigned']} DPS assignments",
         "Manual roster edit — not a fresh optimization."
         if result.get("manual_edit")
@@ -222,6 +287,11 @@ def readable_report(result):
         for r in result.get("rosters", [])
         if r["cancelled"] or len(r["members"]) < r["size"]
     ]
+    issues.extend(
+        f"• {raid_label(r)}: no raid lead"
+        for r in active_raids(result)
+        if lead_text(result, r) == "No raid lead"
+    )
     unplaced = [p["name"] for p in result.get("players", []) if p["eligible"] and not p["placed"]]
     if unplaced:
         issues.append(
@@ -241,6 +311,7 @@ def readable_report(result):
         "bench_rotation_10": "Barrow Deeps",
         "bench_rotation_20": "Hyjal Summit",
         "bench_rotation_both": "Both raids",
+        "bench_rotation_40": "Onyxia",
     }
     if not result.get("scoring_context", {}).get("bench_rotation_enabled", True):
         lines.extend(["", "BENCH ROTATION", "Disabled for this run."])
@@ -298,6 +369,9 @@ def readable_report(result):
                 )
             if g.get("buffs"):
                 lines.append("  Party effects: " + ", ".join(b["name"] for b in g["buffs"]))
+        if not r["cancelled"]:
+            for party, count in open_seats(r).items():
+                lines.append(f"Empty seats in party {party}: {count}")
         for m in r.get("draft_members", []):
             lines.append(f"  Draft: {m['name']} — {role_name(m['role'])}, {m['cls']} / {m['spec']}")
         if r.get("incomplete"):
@@ -374,6 +448,7 @@ def comparison_report(baseline, current):
         baseline.get(k) != current.get(k)
         for k in (
             "planning_low_priority_ids",
+            "planning_raid_lead_ids",
             "planning_offspecs",
             "planning_relationships",
             "planning_parse_records",

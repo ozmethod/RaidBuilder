@@ -822,11 +822,11 @@ class WarcraftLogs(unittest.TestCase):
         )
         self.assertEqual(iid, "p:1")
         self.assertEqual(indices, [0, 1, 2])
-        self.assertEqual(values[2:5], ("Multiple", "—", "45.0 / 66.0"))
+        self.assertEqual(values[2:6], ("Multiple", "—", "—", "45.0 / 66.0"))
         self.assertIn("Multiple", values[1])
         self.assertEqual(
             [label for _, label, _ in parse_table_columns(zones=zones)][2:],
-            ["BD Med/Best", "HS Med/Best", "FR Med/Best", "Status"],
+            ["BD Med/Best", "HS Med/Best", "Onyxia Med/Best", "FR Med/Best", "Status"],
         )
 
     def test_player_parse_table_sorts_numeric_with_missing_last(self):
@@ -955,7 +955,7 @@ class WarcraftLogs(unittest.TestCase):
                     d = WCLDialog(app, dict(profile_source="raid-helper", planning_rows=rows), c)
                 root.update()
                 self.assertEqual(set(d.tree.get_children()), {"p:1", "p:2", "p:3"})
-                self.assertEqual(len(d.tree["columns"]), 5)
+                self.assertEqual(len(d.tree["columns"]), 6)
                 self.assertFalse(hasattr(d, "include_profiles"))
                 self.assertEqual({uid for uid, _ in d.week_targets}, {"1", "2"})
                 self.assertEqual(
@@ -966,7 +966,7 @@ class WarcraftLogs(unittest.TestCase):
                 self.assertEqual(d.week_targets, signup_targets(rows, "raid-helper", c))
                 d.tree.selection_set("p:1")
                 selected = d.selections()
-                self.assertEqual(len(selected), 2)
+                self.assertEqual(len(selected), 3)
                 d.sort_by("10:med_best")
                 self.assertEqual(d.selections(), selected)
                 # Double-click opens the actual profile for the clicked identity, not
@@ -1043,7 +1043,7 @@ class WarcraftLogs(unittest.TestCase):
                 d.tree.selection_set("p:2")
                 d.toggle_view()
                 self.assertEqual(d.detail_uids, {"2"})
-                self.assertEqual(len(d.tree.get_children()), 2)
+                self.assertEqual(len(d.tree.get_children()), 3)
                 # Check the table and actions at the minimum size after scrolling.
                 d.toggle_view()
                 x, y = d.window.minsize()
@@ -1518,12 +1518,14 @@ class WarcraftLogs(unittest.TestCase):
             historical = dict(row(1, "dps", "mage", "fire", n1_10="yes"), profile_id_stable="yes")
             store.observe([historical], "raid-helper", c["nights"], c["raids"])
             targets = profile_targets(store.data["raid-helper"], c)
-            self.assertEqual({t["raid_type"] for _, t in targets}, {"10", "20"})
+            self.assertEqual({t["raid_type"] for _, t in targets}, {"10", "20", "40"})
             self.assertEqual({uid for uid, _ in targets}, {"1"})
             matches = suggest_report_matches(
                 targets, [dict(id=123, name="P1", **{"class": "mage"})], {}
             )
-            self.assertEqual({i: ident for i, (ident, _) in matches.items()}, {0: 123, 1: 123})
+            self.assertEqual(
+                {i: ident for i, (ident, _) in matches.items()}, dict.fromkeys(range(3), 123)
+            )
             store.link_wcl_batch(
                 "raid-helper",
                 [(*targets[i], ident) for i, (ident, _) in matches.items()],
@@ -2166,8 +2168,8 @@ class ParseNight(unittest.TestCase):
         mode = parse.settings(self.c)
         self.assertEqual(parse.actual_percentile(p, "tank", "10", "median"), 0)
         self.assertEqual(parse.points(p, "tank", mode), 0)
-        self.assertEqual(parse.points(p, "dps", mode), 500)
-        self.assertEqual(parse.points(self.players({})[0], "tank", mode), 500)
+        self.assertEqual(parse.points(p, "dps", mode), 300)
+        self.assertEqual(parse.points(self.players({})[0], "tank", mode), 300)
         self.assertEqual(len(p.parse_records), 1)
         self.assertEqual(parse.restrict_records(self.rows, "demo", self.c, self.cache), {})
         unverified = [dict(r, profile_id_stable="no") for r in self.rows]
@@ -2242,7 +2244,7 @@ class LowRosterPriority(unittest.TestCase):
         )
 
     def test_profile_persistence_legacy_default_and_identity_scope(self):
-        from player_profiles import restrict_low_priority
+        from player_profiles import restrict_flagged
 
         c = self.c
         with tempfile.TemporaryDirectory() as tmp:
@@ -2265,13 +2267,13 @@ class LowRosterPriority(unittest.TestCase):
             later["character"] = "Alt"
             store.observe([later], "raid-helper", c["nights"], c["raids"])
             self.assertEqual(ProfileStore(path).low_priority_ids("raid-helper"), ["4"])
-            self.assertEqual(restrict_low_priority([later], "raid-helper", ["4", "missing"]), ["4"])
+            self.assertEqual(restrict_flagged([later], "raid-helper", ["4", "missing"]), ["4"])
             self.assertEqual(
-                restrict_low_priority([dict(later, profile_id_stable="no")], "raid-helper", ["4"]),
+                restrict_flagged([dict(later, profile_id_stable="no")], "raid-helper", ["4"]),
                 [],
             )
             self.assertEqual(
-                restrict_low_priority([dict(later, hypothetical="yes")], "raid-helper", ["4"]),
+                restrict_flagged([dict(later, hypothetical="yes")], "raid-helper", ["4"]),
                 [],
             )
             store.update("raid-helper", "4", **fields)  # old caller must not clear flag
@@ -2293,6 +2295,7 @@ class LowRosterPriority(unittest.TestCase):
 
     def test_all_attendance_bonuses_removed_for_low_priority(self):
         c = self.c
+        c["bench_rotation_enabled"] = True
         # Two distinct raid types of the same capacity for a deterministic
         # small test; the real deployment keeps its 10/20-man settings.
         c["raids"]["20"] = dict(c["raids"]["10"], name="Test second raid type")
@@ -2333,7 +2336,7 @@ class LowRosterPriority(unittest.TestCase):
             dict(config=c, low_priority_ids=[]),
         )
         self.assertEqual(editor.current["points"]["everyone_placed"], 9 * 1234)
-        self.assertEqual(editor.current["points"]["both_raids"], 9 * w["both_raids"])
+        self.assertEqual(editor.current["points"]["both_raids"], 0)
         for key in ("bench_rotation_10", "bench_rotation_20", "bench_rotation_both"):
             self.assertEqual(editor.current["points"][key], 0)
         self.assertEqual(editor.current["points"]["confirmed_signup"], 20 * w["confirmed_signup"])
@@ -2376,7 +2379,7 @@ class LowRosterPriority(unittest.TestCase):
             self.assertEqual(request["saved_offspecs"], {})
             self.assertNotIn("private", json.dumps(request))
             self.assertFalse(request["config"]["bench_rotation_enabled"])
-            self.assertTrue(c["bench_rotation_enabled"])
+            self.assertFalse(c["bench_rotation_enabled"])
             self.assertEqual(request["config"]["weights"], c["weights"])
             app.bench_rotation_enabled.get.return_value = True
             self.assertTrue(RaidApp.request(app)["config"]["bench_rotation_enabled"])
@@ -2833,6 +2836,53 @@ class GuiLayout(unittest.TestCase):
                 )
 
             self.assertEqual(len(board.cards), 11)
+            # Hide bench: no bench cards or drop targets; ticking it off brings them back.
+            layout = deepcopy(board.editor.layout)
+            bench_node = next(node for node in board.cards if node[0][1] is None)
+            board.node = bench_node
+            board.selection()
+            board.hide_bench.set(True)
+            board.toggle_bench()
+            self.assertEqual(len(board.cards), 10)
+            self.assertFalse([t for _, t in board.targets if t[0][1] is None])
+            self.assertIsNone(board.node)
+            self.assertEqual(board.editor.layout, layout)
+            again = VisualRosterEditorDialog(app)
+            self.assertTrue(again.hide_bench.get())
+            again.window.destroy()
+            board.hide_bench.set(False)
+            board.toggle_bench()
+            self.assertEqual(len(board.cards), 11)
+            self.assertIn(bench_node, board.cards)
+            self.assertFalse(app.hide_bench)
+
+            # Sunday has no raid: hidden until asked for, and remembered.
+            def nights():
+                texts = {
+                    board.canvas.itemcget(i, "text")
+                    for i in board.canvas.find_all()
+                    if board.canvas.type(i) == "text"
+                }
+                return texts & {"Tuesday", "Sunday"}
+
+            self.assertEqual(nights(), {"Tuesday"})
+            self.assertEqual({t[0][0] for _, t in board.targets}, {"n1"})
+            board.show_empty_nights.set(True)
+            board.toggle_empty_nights()
+            self.assertEqual(nights(), {"Tuesday", "Sunday"})
+            self.assertTrue(app.show_empty_nights)
+            board.node = (("n2", None, None), "1")
+            board.show_empty_nights.set(False)
+            board.toggle_empty_nights()
+            self.assertEqual(nights(), {"Tuesday"})
+            self.assertIsNone(board.node)
+            # A raid that loses a player while being edited keeps its night on the board.
+            seats = board.editor.layout[a]
+            taken = seats.pop()
+            self.assertEqual(list(board.shown_nights()), ["n1"])
+            seats.append(taken)
+            self.assertEqual(board.editor.layout, layout)
+            root.update()
             original_geometry = board.window.geometry()
             board.maximize_btn.invoke()
             root.update()
@@ -2930,6 +2980,38 @@ class GuiLayout(unittest.TestCase):
             self.assertEqual(export.preview.get("1.0", "end-1c"), "")
             self.assertEqual(str(export.copy_message_button.cget("state")), "disabled")
             self.assertIsNotNone(export.full_image)
+            self.assertEqual(len(export.items), 1)  # one raid: nothing to combine
+            export.window.destroy()
+
+            # Several raids: a last entry with every roster in one image and no pings.
+            rows[0]["profile_id_stable"] = "yes"
+            first = app.result["rosters"][0]
+            app.result["rosters"] = [
+                first,
+                dict(first, night="Thursday", run=2),
+                dict(first, night="Friday", cancelled=True),
+            ]
+            export = DiscordExportDialog(app)
+            self.assertEqual(export.combo.current(), 0)  # a single raid is still the default
+            labels = export.combo.cget("values")
+            self.assertEqual((len(labels), labels[-1]), (3, "All raids · image only"))
+            export.step(5)
+            self.assertEqual(export.combo.current(), 2)
+            self.assertEqual(export.full_image.size, (1220, 1072))
+            self.assertEqual(export.preview.get("1.0", "end-1c"), "")
+            self.assertEqual(str(export.copy_message_button.cget("state")), "disabled")
+            self.assertEqual(str(export.copy_image_button.cget("state")), "normal")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "all.png"
+                with mock.patch(
+                    "raid_discord_ui.filedialog.asksaveasfilename", return_value=str(path)
+                ) as ask:
+                    export.save_image()
+                self.assertEqual(ask.call_args.kwargs["initialfile"], "All_raids.png")
+                self.assertTrue(path.is_file())
+            export.step(-1)
+            self.assertEqual(export.full_image.size, (1220, 536))
+            self.assertIn("<@", export.preview.get("1.0", "end-1c"))
             export.window.destroy()
         finally:
             root.destroy()
@@ -3053,18 +3135,33 @@ class GuiLayout(unittest.TestCase):
                 store = ProfileStore(Path(directory) / "profiles.json")
                 with mock.patch("raid_gui.ProfileStore", return_value=store):
                     app = RaidApp(root)
-                self.assertEqual(app.calculate_button.cget("text"), "1 additional raid")
+                self.assertEqual(
+                    {t: b.cget("text") for t, b in app.calculate_buttons.items()},
+                    {"10": "1 additional Barrow", "20": "1 additional Hyjal"},
+                )
+                with (
+                    mock.patch.object(app, "can_calculate", return_value=True),
+                    mock.patch.object(app, "launch_worker") as launch,
+                ):
+                    app.last_successful_request = {}
+                    app.result = dict(planning_rows=[], rosters=[])
+                    app.update_calculate_button()
+                    for raid_type, button in app.calculate_buttons.items():
+                        button.invoke()
+                        self.assertEqual(launch.call_args.args[0]["raid_type"], raid_type)
+                app.result = app.last_successful_request = None
+                app.update_calculate_button()
                 self.assertFalse(hasattr(app, "explain_button"))
                 rotation_check = next(
                     w
                     for w in descendants(app.setup)
                     if isinstance(w, ttk.Checkbutton) and w.cget("text") == "Use bench rotation"
                 )
-                self.assertTrue(app.bench_rotation_enabled.get())
-                rotation_check.invoke()
                 self.assertFalse(app.bench_rotation_enabled.get())
                 rotation_check.invoke()
                 self.assertTrue(app.bench_rotation_enabled.get())
+                rotation_check.invoke()
+                self.assertFalse(app.bench_rotation_enabled.get())
                 at_minimum(root)
                 self.assertTrue(app.summary_compact.winfo_ismapped())
                 self.assertFalse(app.summary_cards.winfo_ismapped())
@@ -3421,10 +3518,10 @@ class LockoutOverride(unittest.TestCase):
         self.assertIn("bench", str(conflict.exception))
         self.assertEqual(ed.layout, original)
         self.assertFalse(ed.history)
-        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=False):
+        with mock.patch("raid_editor_ui.messagebox.askyesnocancel", return_value=None):
             self.assertFalse(move_with_confirmation(ed, (bench, "14"), (tue, "4"), mock.Mock()))
         self.assertEqual(ed.layout, original)
-        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=True) as ask:
+        with mock.patch("raid_editor_ui.messagebox.askyesnocancel", return_value=True) as ask:
             self.assertTrue(move_with_confirmation(ed, (bench, "14"), (tue, "4"), mock.Mock()))
         ask.assert_called_once()
         self.assertIn(("14", "dps"), ed.layout[tue])
@@ -3445,7 +3542,9 @@ class LockoutOverride(unittest.TestCase):
 
     def test_conflict_can_create_repairable_unfilled_earlier_raid(self):
         ed, bench, tue, sun = self.setup_editor(second_sunday=True)
-        ed.move("14", bench, tue, "4", resolve_conflicts=True)
+        with self.assertRaisesRegex(ValueError, "Earlier 10-man"):
+            ed.move("14", bench, tue, "4", resolve_conflicts=True)
+        ed.move("14", bench, tue, "4", resolve_conflicts=True, allow_rule_break=True)
         self.assertEqual(len(ed.layout[sun]), 4)
         self.assertTrue(any("Earlier 10-man" in w for w in ed.current["warnings"]))
         with self.assertRaisesRegex(ValueError, "Earlier 10-man|Incomplete roster"):
@@ -3581,6 +3680,7 @@ class EditorApplyConfirmation(unittest.TestCase):
             with self.subTest(delta=delta, approved=approved):
                 dialog = mock.Mock(base=None)
                 dialog.editor.baseline = {"score": 1000}
+                dialog.editor.apply_problems.return_value = []
                 dialog.editor.current = {"score": 1000 + delta}
                 original = dialog.app.result
                 with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=approved) as ask:
@@ -3595,11 +3695,12 @@ class EditorApplyConfirmation(unittest.TestCase):
                     dialog.window.destroy.assert_called_once()
                     dialog.app.render.assert_called_once()
 
-    def test_invalid_roster_still_blocked(self):
+    def test_impossible_roster_still_blocked(self):
         from raid_editor_ui import RosterEditorDialog
 
         dialog = mock.Mock()
         dialog.editor.baseline = {"score": 1000}
+        dialog.editor.apply_problems.return_value = []
         dialog.editor.current = {"score": 999}
         dialog.editor.result.side_effect = ValueError("Incomplete roster")
         original = dialog.app.result
@@ -3778,14 +3879,16 @@ class BenchAvailability(unittest.TestCase):
         ed = self.make_editor(lockouts=True)
         bench, party = ("n1", None, None), ("n1", "10", 1)
         original = {k: list(v) for k, v in ed.layout.items()}
-        with mock.patch("raid_editor_ui.messagebox.askyesno", side_effect=[True, False]) as ask:
+        unsigned = mock.patch("raid_editor_ui.messagebox.askyesno", return_value=True)
+        lockout = "raid_editor_ui.messagebox.askyesnocancel"
+        with unsigned as first, mock.patch(lockout, return_value=None) as second:
             self.assertFalse(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
-        self.assertEqual(ask.call_count, 2)
+        self.assertEqual((first.call_count, second.call_count), (1, 1))
         self.assertEqual(ed.layout, original)
         self.assertFalse(ed.history)
-        with mock.patch("raid_editor_ui.messagebox.askyesno", side_effect=[True, True]) as ask:
+        with unsigned as first, mock.patch(lockout, return_value=True) as second:
             self.assertTrue(move_with_confirmation(ed, (bench, "B"), (party, "5"), mock.Mock()))
-        self.assertEqual(ask.call_count, 2)
+        self.assertEqual((first.call_count, second.call_count), (1, 1))
         self.assertIn(("B", "dps"), ed.layout[party])
         self.assertEqual(sum(p == "B" for members in ed.layout.values() for p, _ in members), 1)
         ed.undo()
@@ -4071,6 +4174,7 @@ class WeeklyReset(unittest.TestCase):
         from raid_gui import RaidApp
 
         app = mock.Mock()
+        app.clear_events = lambda: RaidApp.clear_events(app)
         app.running = False
         app.result = {"rosters": ["old"], "warnings": ["old"]}
         app.roster_baseline = {"old": True}
@@ -4090,7 +4194,7 @@ class WeeklyReset(unittest.TestCase):
         }
         app.cfg = config()
         before = json.dumps(app.cfg)
-        app.metrics = {k: mock.Mock() for k in ("raids", "filled", "placed", "both")}
+        app.metrics = {k: mock.Mock() for k in ("raids", "filled", "signed_up", "raid_counts")}
         for widget in (app.raid_tree, app.party_tree, app.effect_tree, app.player_tree):
             widget.get_children.return_value = ["old"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -4850,11 +4954,11 @@ class AttendanceHistory(unittest.TestCase):
         credits = {"10": 2, "20": 1, "both": 1}
         self.assertEqual(
             list(rotation_awards(credits, weights, {"10"}, ("10", "20")).values()),
-            [30, 0, 0],
+            [30, 0, 0, 0],
         )
         self.assertEqual(
             list(rotation_awards(credits, weights, {"10", "20"}, ("10", "20")).values()),
-            [30, 20, 25],
+            [30, 20, 25, 0],
         )
         self.assertEqual(
             sum(
@@ -4881,7 +4985,7 @@ class AttendanceHistory(unittest.TestCase):
                         target["planning_rows"],
                         "raid-helper",
                         target["event_sources"],
-                        config(),
+                        dict(config(), bench_rotation_enabled=True),
                     )
 
                 credits, warning = load()
@@ -4899,6 +5003,7 @@ class AttendanceHistory(unittest.TestCase):
 
     def test_rotation_solver_and_manual_score_agree(self):
         c = config()
+        c["bench_rotation_enabled"] = True
         c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
         roles = [
             ("tank", "warrior", "protection"),
@@ -4932,6 +5037,7 @@ class AttendanceHistory(unittest.TestCase):
         from raid_reporting import readable_report
 
         c = config()
+        c["bench_rotation_enabled"] = True
         c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
         c["raids"]["20"] = dict(c["raids"]["10"], name="Test second raid type")
         roles = [
@@ -4954,6 +5060,7 @@ class AttendanceHistory(unittest.TestCase):
             )
         result = rb.solve(players, c, [], [])
         expected = sum(original_weights["bench_rotation_" + t] * v for t, v in credits["4"].items())
+        expected += original_weights["both_raids"]  # it goes by the same history
         self.assertEqual(
             enabled["solver_stats"]["score"] - result["solver_stats"]["score"], expected
         )
@@ -4977,9 +5084,7 @@ class AttendanceHistory(unittest.TestCase):
         self.assertEqual(
             editor.current["points"]["everyone_placed"], 10 * original_weights["everyone_placed"]
         )
-        self.assertEqual(
-            editor.current["points"]["both_raids"], 10 * original_weights["both_raids"]
-        )
+        self.assertEqual(editor.current["points"]["both_raids"], 0)
         c["bench_rotation_enabled"] = True
         self.assertEqual(
             rb.solve(players, c, [], [])["solver_stats"]["score"], enabled["solver_stats"]["score"]
@@ -4987,6 +5092,7 @@ class AttendanceHistory(unittest.TestCase):
 
     def test_combined_rotation_bonus_awarded_only_for_both_raids(self):
         c = config()
+        c["bench_rotation_enabled"] = True
         c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
         roles = [("tank", "warrior", "protection"), ("tank", "druid", "feral")]
         roles += [("healer", "priest", "holy")] * 4
@@ -5009,6 +5115,8 @@ class AttendanceHistory(unittest.TestCase):
             dict(config=c),
         )
         self.assertEqual(editor.current["points"]["bench_rotation_both"], 120)
+        # Everyone here gets both raids; only the one who missed out before earns the bonus.
+        self.assertEqual(editor.current["points"]["both_raids"], c["weights"]["both_raids"])
         self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
 
     def test_discord_export_button_records_current_snapshot_and_handles_cancellations(
@@ -5268,6 +5376,30 @@ class AdditionalRaidRecruitment(unittest.TestCase):
         )
         self.assertEqual(sum(len(result["slots"][slot]) for slot in active), 30)
 
+    def test_only_the_wanted_raid_is_planned(self):
+        """Hyjal needs 1 PUG and Barrow 2, but the chosen button decides."""
+        c = config()
+        _, rosters, players = self.make_players(
+            c, [("n1", "10", self.SMALL[:8], False), ("n2", "20", self.LARGE[:19], False)]
+        )
+        for wanted, night, count in (("10", "n1", 2), ("20", "n2", 1), (None, "n2", 1)):
+            plan = rr.calculate(players, c, rosters, lambda *a, **k: None, wanted)
+            self.assertEqual((plan["night"], len(plan["recruits"])), (night, count), wanted)
+            self.assertIn(wanted, (None, plan["raid_type"]))
+
+    def test_message_when_the_wanted_raid_cannot_be_added(self):
+        c = config()
+        _, rosters, players = self.make_players(c, [("n1", "20", self.LARGE, True)])
+        c["event_slots"] = ["n1_20"]
+        for wanted, text in (
+            ("20", "Every Hyjal Summit event this week already has its raid"),
+            ("10", "There is no Barrow Deeps event this week"),
+        ):
+            plan = rr.calculate(players, c, rosters, lambda *a, **k: None, wanted)
+            self.assertFalse(plan["feasible"])
+            self.assertEqual(plan["recruits"], [])
+            self.assertIn(text, plan["message"])
+
     def test_no_second_twenty_man_on_either_night(self):
         c = config()
         _, rosters, players = self.make_players(
@@ -5331,6 +5463,7 @@ class AdditionalRaidRecruitment(unittest.TestCase):
                 recruits=[],
                 night=n,
                 raid_type=t,
+                kind=f"{size}-man",
                 capacity=size,
                 penalty=0,
                 minimum_proven=True,
@@ -5755,10 +5888,11 @@ class SignupPriority(unittest.TestCase):
             8 * c["weights"]["confirmed_signup"] + c["weights"]["bench_signup"],
         )
         before = editor.current["score"]
-        # Manual swap to an identical tentative player loses exactly the signup bonus.
+        # An identical tentative player earns neither the signup nor the first-raid bonus.
         party = next(k for k, m in editor.layout.items() if any(pid == "6" for pid, r in m))
         editor.move("4", ("n1", None, None), party, "6")
-        self.assertEqual(editor.current["score"], before - c["weights"]["confirmed_signup"])
+        lost = c["weights"]["confirmed_signup"] + c["weights"]["everyone_placed"]
+        self.assertEqual(editor.current["score"], before - lost)
 
     def test_bench_and_late_weight_order(self):
         roles = [
@@ -6664,8 +6798,7 @@ class TeamFixture:
                 )
         rows.append(row("x", "dps", "mage", "fire", n1_10="yes"))
         sources = {"n1_10": dict(event_id="1", date=self.TUESDAY)}
-        if sunday:
-            sources["n2_10"] = dict(event_id="2", date=self.SUNDAY)
+        sources["n2_10"] = dict(event_id="2", date=self.SUNDAY)
         result = dict(
             rosters=rosters,
             planning_rows=rows,
@@ -7059,7 +7192,7 @@ class TeamRosterPugs(TeamFixture, unittest.TestCase):
         ed = self.build(sunday=False)
         self.assertEqual(ed.accepted_unopened, set())
         ed.accepted_unopened = set()
-        with mock.patch.object(ed, "viable_unopened", return_value={("n2", "10")}):
+        with mock.patch.object(ed, "viable_unopened", return_value={("n1", "20")}):
             self.assertIn("unopened raid", " ".join(ed.structural_issues(ed.layout)))
 
 
@@ -8345,6 +8478,58 @@ class PublishAllRaids(unittest.TestCase):
             dialog._publish_native()
         dialog.publisher.publish.assert_called_once_with(self.fakes[0], "999999999999999999", "KEY")
 
+    def test_known_channels_are_shown_by_name_and_sent_by_id(self):
+        from raid_helper_draft import channel_label, preview_text
+
+        self.fakes[0]["source_event"]["channel_name"] = "tues-barrow"
+        self.fakes[1]["source_event"]["channel_name"] = "tues-20s"
+        dialog = self.dialog()
+        preview = dialog.preview.get("1.0", "end")
+        self.assertIn("Destination channel: #tues-barrow", preview)
+        self.assertIn("Source channel: #tues-20s", preview)
+        self.assertNotIn("100000000000000001", preview)
+        self.assertIn("Destination channel: 100000000000000003", preview)  # name unknown
+        self.assertIn("Source channel: Not available", preview_text(fake_draft("X", "Y", "")))
+        self.assertEqual(channel_label({"channel_id": "", "channel_name": "x"}), "")
+
+        dialog.publisher = mock.Mock()
+        dialog.combo.current(1)
+        dialog.select()
+        self.assertEqual(dialog.channel.get(), "#tues-barrow")
+        with (
+            mock.patch("raid_helper_draft_ui.credential", return_value="KEY"),
+            mock.patch("raid_helper_draft_ui.messagebox.askyesno", return_value=True) as ask,
+            mock.patch.object(dialog, "launch", side_effect=lambda action, work: work()),
+        ):
+            for typed, sent in (
+                ("#tues-barrow", "100000000000000001"),
+                ("Tues-20s", "100000000000000002"),
+                ("999999999999999999", "999999999999999999"),
+            ):
+                dialog.channel.set(typed)
+                dialog._publish_native()
+                self.assertEqual(dialog.publisher.publish.call_args.args[1], sent)
+                self.assertIn(typed, ask.call_args.args[1])
+            dialog.publisher.publish.reset_mock()
+            for unknown in ("#general", "", "123"):
+                dialog.channel.set(unknown)
+                dialog._publish_native()
+            dialog.publisher.publish.assert_not_called()
+            self.assertEqual(self.error.call_count, 3)
+
+    def test_import_keeps_the_channel_name(self):
+        sources = {}
+        event = dict(
+            id="1",
+            title="Hyjal 20 Man",
+            date="22-12-2026",
+            channelId="100000000000000001",
+            channelName="dec-22-tues-20s",
+            signUps=[],
+        )
+        rh.events_to_rows([event], config(), event_sources=sources)
+        self.assertEqual(sources["n1_20"]["channel_name"], "dec-22-tues-20s")
+
     def test_a_raid_without_a_channel_blocks_the_whole_send(self):
         self.fakes[1]["source_event"]["channel_id"] = ""
         dialog = self.dialog()
@@ -8488,7 +8673,7 @@ class PackagedBuildSupport(unittest.TestCase):
 
         report = worker.selftest()
         self.assertTrue(report["solved"])
-        self.assertEqual(report["raids"], ["10", "20"])
+        self.assertEqual(report["raids"], ["10", "20", "40"])
 
     def test_packaged_build_can_remember_wcl_credentials_from_its_bundle(self):
         import raid_wcl
@@ -8601,6 +8786,261 @@ class WindowPlacement(unittest.TestCase):
             self.assertEqual(small.geometry().split("+")[0], "340x200")
         finally:
             root.destroy()
+
+
+class FindRaids(unittest.TestCase):
+    """Raid-Helper's server list turned into the week's signup sources."""
+
+    WEEK = date(2026, 12, 22)
+    SERVER = "100000000000000009"
+
+    def event(self, i, title, day, **more):
+        start = datetime(2026, 12, day, 2, tzinfo=timezone.utc)  # 9 pm the day before
+        return dict(id=str(10**17 + i), title=title, startTime=int(start.timestamp()), **more)
+
+    def server(self):
+        """(fetch, load, log) of a pretend server with two pages of events."""
+        pages = [
+            [
+                self.event(1, "Hyjal Tuesday/Wednesday 20 Man", 23, signUpCount=5),
+                self.event(2, "Too early", 22),  # Monday evening, still last week
+                self.event(3, "Raid night", 25),
+            ],
+            [
+                self.event(4, "Hyjal alts 20 Man", 23),
+                self.event(5, "Guild meeting", 28),
+                self.event(6, "Barrow 10 Man", 29),  # Monday evening, last day of the week
+                self.event(7, "Hyjal 20 Man", 30),  # next week
+                self.event(8, "Onyxia", 27),
+                {"id": str(10**17 + 9), "title": "No date"},
+            ],
+        ]
+        log = []
+
+        def fetch(server, key, page):
+            log.append((server, key, page))
+            return dict(pages=2, currentPage=page, postedEvents=pages[page - 1])
+
+        def load(event_id):
+            log.append(event_id)
+            if event_id.endswith("8"):
+                raise rh.RaidHelperError("gone")
+            extra = {"description": "Barrow Deeps"} if event_id.endswith("3") else {}
+            return dict(id=event_id, channelName="raids", signUps=[{}, {}], **extra)
+
+        return fetch, load, log
+
+    def find(self):
+        import raid_helper_find as finder
+
+        fetch, load, log = self.server()
+        with mock.patch("raid_helper_find.time.sleep"):
+            return finder.find_week(self.WEEK, self.SERVER, "KEY", config(), fetch, load), log
+
+    def test_only_the_weeks_events_with_their_raids(self):
+        found, log = self.find()
+        self.assertEqual(
+            [(e["title"], e["date"].day, e["raid"], e["suggested"]) for e in found],
+            [
+                ("Hyjal Tuesday/Wednesday 20 Man", 22, "20", True),
+                ("Hyjal alts 20 Man", 22, "20", False),
+                ("Raid night", 24, "10", True),  # told by its description
+                ("Onyxia", 26, "40", False),
+                ("Guild meeting", 27, None, False),
+                ("Barrow 10 Man", 28, "10", True),
+            ],
+        )
+        self.assertEqual(found[1]["problem"], "same raid and day as another event")
+        self.assertEqual(found[3]["problem"], "could not be loaded")
+        self.assertEqual((found[0]["signups"], found[0]["channel"]), (2, "raids"))
+        self.assertEqual(log[:2], [(self.SERVER, "KEY", 1), (self.SERVER, "KEY", 2)])
+        self.assertEqual(len(log), 2 + 6)  # nothing outside the week is loaded
+
+    def test_paging_and_bad_answers(self):
+        import raid_helper_find as finder
+
+        empty = dict(pages=0, currentPage=0, postedEvents=[])
+        self.assertEqual(finder.list_events("1", "k", lambda *a: empty), [])
+        # A server that ignores the page number must not be read forever.
+        same = dict(pages=99, postedEvents=[{"id": "5"}])
+        with mock.patch("raid_helper_find.time.sleep"):
+            self.assertEqual(finder.list_events("1", "k", lambda *a: same), [{"id": "5"}])
+        for bad in (None, [], {"status": "failed", "reason": "wrong key"}):
+            with self.assertRaisesRegex(rh.RaidHelperError, "did not send a list"):
+                finder.list_events("1", "k", lambda *a, bad=bad: bad)
+
+    def test_request_and_errors(self):
+        import io
+        from urllib.error import HTTPError
+
+        import raid_helper_find as finder
+
+        opener = mock.Mock()
+        opener.open.return_value = io.BytesIO(b'{"postedEvents": []}')
+        with (
+            mock.patch("raid_helper_find.build_opener", return_value=opener) as build,
+            mock.patch("raid_helper_find.time.sleep"),
+        ):
+            finder.fetch_page(self.SERVER, "SECRET", 3)
+            request = opener.open.call_args.args[0]
+            self.assertEqual(
+                request.full_url, f"https://raid-helper.xyz/api/v4/servers/{self.SERVER}/events"
+            )
+            self.assertEqual(request.get_header("Authorization"), "SECRET")
+            self.assertEqual(request.get_header("Page"), "3")
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(type(build.call_args.args[0]).__name__, "NoRedirect")
+            for code, text, tries in (
+                (401, "refused the API key", 1),
+                (404, "does not know this server", 1),
+                (429, "busy", 3),
+                (500, "error 500", 1),
+            ):
+                opener.open.reset_mock()
+                opener.open.side_effect = HTTPError("SECRET", code, "SECRET", {}, None)
+                with self.assertRaisesRegex(rh.RaidHelperError, text) as caught:
+                    finder.fetch_page(self.SERVER, "SECRET", 1)
+                self.assertNotIn("SECRET", str(caught.exception))
+                self.assertEqual(opener.open.call_count, tries)
+
+    def test_settings_and_credentials(self):
+        import raid_helper_find as finder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data" / "s.json"
+            self.assertEqual(finder.load_settings(path), {"api_key": "", "server_id": ""})
+            finder.save_settings("KEY", self.SERVER, path)
+            self.assertEqual(
+                finder.load_settings(path), {"api_key": "KEY", "server_id": self.SERVER}
+            )
+            path.write_text("[broken")
+            self.assertEqual(finder.load_settings(path)["api_key"], "")
+        self.assertEqual(
+            finder.check_credentials(" KEY ", f" {self.SERVER}\n"), ("KEY", self.SERVER)
+        )
+        for key, server in (("", self.SERVER), ("a b", self.SERVER), ("KEY", "my server")):
+            with self.assertRaises(rh.RaidHelperError):
+                finder.check_credentials(key, server)
+        self.assertEqual(finder.server_id_of(None), "")
+        self.assertEqual(
+            finder.server_id_of({"event_sources": {"n1_20": {"server_id": self.SERVER}}}),
+            self.SERVER,
+        )
+
+    def test_button_is_shown_but_off_and_the_window_fills_setup(self):
+        import time
+
+        try:
+            import tkinter as tk
+
+            import raid_helper_find as finder
+            from raid_gui import RaidApp
+            from raid_helper_find_ui import FindRaidsDialog
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        self.addCleanup(root.destroy)
+        app = RaidApp(root)
+        self.assertEqual(app.find_raids_button.cget("text"), "Find this week's raids…")
+        self.assertEqual(str(app.find_raids_button["state"]), "disabled")
+        found, _ = self.find()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(finder, "SETTINGS_PATH", Path(tmp) / "s.json"),
+            mock.patch.object(finder, "current_week", return_value=self.WEEK),
+            mock.patch.object(finder, "find_week", return_value=found) as search,
+            mock.patch("raid_helper_find_ui.messagebox.showerror") as error,
+        ):
+            dialog = FindRaidsDialog(app, 14)
+            self.assertEqual(dialog.week.get(), "Tue Dec 22 – Mon Dec 28, 2026 (this week)")
+            dialog.find()  # no key yet
+            error.assert_called_once()
+            search.assert_not_called()
+            error.reset_mock()
+            dialog.key.set("KEY")
+            dialog.server.set(self.SERVER)
+            dialog.find()
+            deadline = time.monotonic() + 10
+            while dialog.busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertEqual(search.call_args.args[:3], (self.WEEK, self.SERVER, "KEY"))
+            self.assertEqual(finder.load_settings()["api_key"], "KEY")
+            self.assertEqual([e["raid"] for e in dialog.ticked()], ["20", "10", "10"])
+            # The second Hyjal that night cannot be used with the first.
+            second = found[1]["id"]
+            dialog.ticks[second].set(True)
+            dialog.use()
+            error.assert_called_once()
+            self.assertTrue(dialog.window.winfo_exists())
+            dialog.ticks[second].set(False)
+            app.raid_choices = {"old": "20"}
+            dialog.use()
+            self.assertFalse(dialog.window.winfo_exists())
+            self.assertEqual(
+                app.event_text.get("1.0", "end").split(),
+                [finder.EVENT_LINK + found[i]["id"] for i in (0, 2, 5)],
+            )
+            self.assertEqual(app.raid_choices, {})
+
+
+class ReusedWindows(unittest.TestCase):
+    """Windows made once at startup must follow the app to another monitor."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        self.addCleanup(self.root.destroy)
+
+    def test_report_windows_open_where_the_app_is_now(self):
+        from raid_gui import RaidApp
+
+        app = RaidApp(self.root)
+        self.root.update()
+        app.result = {"rosters": []}
+        app.render_comparison = mock.Mock()
+        second = (3000, 100, 1600, 900)
+        for name, win in app.result_windows.items():
+            with mock.patch("raid_gui_layout.monitor_work_area", return_value=second):
+                app.open_result_window(name)
+            size, x, y = win.geometry().split("+")
+            self.assertGreaterEqual(int(x), 3000, name)
+            self.assertGreaterEqual(int(y), 100, name)
+            self.assertNotEqual(win.state(), "withdrawn")
+            # An open window is not moved again, only raised.
+            with mock.patch("raid_gui_layout.fit_window") as fit:
+                app.open_result_window(name)
+                fit.assert_not_called()
+                # A closed one is placed anew and keeps its size.
+                win.withdraw()
+                app.open_result_window(name)
+                self.assertEqual(fit.call_args.args[1], tuple(map(int, size.split("x"))))
+
+    def test_owner_is_the_nearest_window_on_screen(self):
+        import tkinter as tk
+
+        from raid_gui_layout import owner_of, target_monitor
+
+        self.root.geometry("600x400+0+0")
+        self.root.update()
+        hidden = tk.Toplevel(self.root)
+        hidden.withdraw()
+        self.assertIs(owner_of(tk.Toplevel(hidden)), self.root)
+        # A minimized app still decides the monitor, but there is nothing to centre over.
+        owner = mock.Mock()
+        owner.state.return_value = "iconic"
+        with mock.patch("raid_gui_layout.monitor_work_area", return_value=(9, 9, 9, 9)) as area:
+            self.assertEqual(target_monitor(hidden, owner), ((9, 9, 9, 9), None))
+            area.assert_called_once_with(owner)
 
 
 class FakeGitHub:
@@ -8913,6 +9353,1823 @@ class TeamGitHubStore(TeamFixture, unittest.TestCase):
     def test_the_token_is_only_sent_as_a_header(self):
         self.store.create("weeks/2026-12-22/a.json", b"1")
         self.assertTrue(all("secret" not in path for _, path, _ in self.fake.requests))
+
+
+class Onyxia(unittest.TestCase):
+    """40 players, no lockout against the other raids, optional splits, own attendance."""
+
+    SPECS = (
+        [("tank", "warrior", "protection")] * 4
+        + [("healer", "priest", "holy")] * 4
+        + [("healer", "shaman", "restoration")] * 4
+        + [("dps", "mage", "fire"), ("dps", "rogue", "combat"), ("dps", "hunter", "marksmanship")]
+        * 20
+    )
+
+    def rows(self, count, **marks):
+        return [row(i, *spec, **marks) for i, spec in enumerate(self.SPECS[:count], 1)]
+
+    def build(self, rows, starts=(), split=None, limit=3):
+        import raid_types
+
+        c = config()
+        c["solver"].update(time_limit_seconds=limit, workers=2)
+        c = raid_types.with_onyxia(c, split)
+        sources = {
+            k: dict(event_id=str(i), date="2026-12-22", **({"start": s} if s else {}))
+            for i, (k, s) in enumerate(starts, 1)
+        }
+        request = dict(config=c, events=[], snapshot=dict(rows=rows, event_sources=sources))
+        return run(request), request
+
+    def seats(self, result):
+        seats = {}
+        for r in result["rosters"]:
+            if not r["cancelled"]:
+                seats[r["night_key"], r["raid_type"], r["run"]] = {
+                    m["player_id"] for m in r["members"]
+                }
+        return seats
+
+    def test_title_wins_over_size_and_start_time_is_kept(self):
+        raids = config()["raids"]
+        for title in ("Onyxia", "Tuesday Ony!", "Onyxia Splits 20 Man", "ONYXIA 40 man"):
+            self.assertEqual(rh.raid_of({"title": title}, raids), "40", title)
+        self.assertEqual(rh.raid_of({"title": "Hyjal Summit 20 Man (Ony after)"}, raids), "20")
+        self.assertEqual(rh.raid_of({"title": "Colony 10 Man"}, raids), "10")
+        self.assertEqual(rh.start_of({"startTime": "1782172800"}), 1782172800)
+        self.assertIsNone(rh.start_of({"date": "22-12-2026"}))
+
+    def test_same_night_raids_share_players_unless_they_start_together(self):
+        rows = self.rows(45, n1_20="yes", n1_40="yes")
+        result, request = self.build(rows, [("n1_20", 1000), ("n1_40", 9000)])
+        seats = self.seats(result)
+        self.assertEqual(
+            {k: len(v) for k, v in seats.items()}, {("n1", "20", 1): 20, ("n1", "40", 1): 40}
+        )
+        self.assertGreaterEqual(len(seats["n1", "20", 1] & seats["n1", "40", 1]), 15)
+        ony = next(r for r in result["rosters"] if r["raid_type"] == "40" and not r["cancelled"])
+        self.assertTrue(2 <= ony["roles"]["tank"] <= 3 and 6 <= ony["roles"]["healer"] <= 7)
+        # Night 2 has no Onyxia signups, so nothing is reported as cancelled there.
+        self.assertFalse(
+            [r for r in result["rosters"] if r["raid_type"] == "40" and r["night_key"] == "n2"]
+        )
+        # First raid / both raids only look at Barrow Deeps and Hyjal Summit.
+        self.assertEqual(result["metrics"]["placed"], 20)
+        self.assertEqual(result["metrics"]["eligible"], 45)
+        self.assertEqual(sum(p["separate"]["40"] for p in result["players"]), 40)
+        both = next(p for p in result["players"] if p["separate"]["40"] and p["placed"])
+        self.assertIn("Hyjal", both["nights"]["n1"])
+        self.assertIn("Onyxia", both["nights"]["n1"])
+
+        editor = RosterEditor(result, request)
+        self.assertEqual(editor.current["structural_warnings"], [])
+        benched = {pid for _, ids in editor.bench_groups("n1") for pid in ids}
+        self.assertEqual(benched, set(editor.bench("n1")))
+        self.assertGreaterEqual(len(benched), 25)  # 25 outside Hyjal at least
+
+        same, _ = self.build(rows, [("n1_20", 1000), ("n1_40", 1000)])
+        seats = list(self.seats(same).values())
+        self.assertEqual(sum(map(len, seats)), len(set().union(*seats)))
+        self.assertEqual(same["clashes"], [["n1_20", "n1_40"]])
+
+    def test_editor_seats_a_player_in_onyxia_without_leaving_the_other_raid(self):
+        rows = self.rows(45, n1_20="yes", n1_40="yes")
+        result, request = self.build(rows, [("n1_20", 1000), ("n1_40", 9000)])
+        editor = RosterEditor(result, request)
+        hyjal = {p for k, ms in editor.layout.items() if k[1] == "20" for p, _ in ms}
+        # Bench one Onyxia DPS who is also in Hyjal: Hyjal is untouched, and back again.
+        party, pid = next(
+            (k, p)
+            for k, ms in editor.layout.items()
+            if k[1] == "40"
+            for p, r in ms
+            if r == "dps" and p in hyjal
+        )
+        bench = ("n1", None, None)
+        editor.move(pid, party, bench)
+        self.assertEqual(editor.seats()[pid], [("n1", "20")])
+        self.assertIn(pid, editor.bench("n1"))
+        editor.move(pid, bench, party)
+        self.assertEqual(sorted(editor.seats()[pid]), [("n1", "20"), ("n1", "40")])
+        # The same roster breaks a rule once both raids start at the same time.
+        result["event_sources"]["n1_40"]["start"] = 1000
+        clashing = RosterEditor(result, request)
+        self.assertIn("at the same time", " ".join(clashing.current["warnings"]))
+        with self.assertRaisesRegex(ValueError, "already assigned to a raid that night"):
+            clashing.result()
+
+    def test_splits_fill_as_many_groups_as_possible(self):
+        result, request = self.build(self.rows(45, n1_40="yes"), split=20)
+        seats = self.seats(result)
+        self.assertEqual(
+            {k: len(v) for k, v in seats.items()}, {("n1", "40", 1): 20, ("n1", "40", 2): 20}
+        )
+        self.assertFalse(seats["n1", "40", 1] & seats["n1", "40", 2])
+        for r in result["rosters"]:
+            if not r["cancelled"]:
+                self.assertTrue(2 <= r["roles"]["tank"] <= 3, r["roles"])
+                self.assertTrue(4 <= r["roles"]["healer"] <= 7, r["roles"])
+        self.assertEqual(result["metrics"]["eligible"], 0)
+        self.assertEqual(sum(not p["separate"]["40"] for p in result["players"]), 5)
+        editor = RosterEditor(result, request)
+        self.assertEqual(len(editor.active), 2)
+        from raid_reporting import readable_report
+
+        report = readable_report(result)
+        self.assertIn("40/45 players in Onyxia", report)
+        # An odd size works too: the last party is simply short.
+        odd, _ = self.build(self.rows(30, n1_40="yes"), split=13)
+        self.assertEqual([len(v) for v in self.seats(odd).values()], [13, 13])
+
+    def test_additional_raid_plans_the_missing_onyxia_seats(self):
+        import raid_types
+        from raid_gui_worker import prepare
+
+        rows = self.rows(45, n1_40="yes")
+        no_tanks = [r for r in rows if r["role"] != "tank"][:39]  # nobody can tank
+        result, request = self.build(no_tanks, [("n1_40", 9000)])
+        self.assertFalse(self.seats(result))
+        ctx = prepare(request)
+        plan = rr.calculate(ctx["players"], ctx["cfg"], result["rosters"], lambda *a, **k: None)
+        self.assertEqual([r["role"] for r in plan["recruits"]], ["tank", "tank"])
+        self.assertEqual(plan["recruits"][0]["availability"], ["n1_40"])
+        self.assertIn("Extra Onyxia", plan["message"])
+        added = validate_recruits(plan["recruits"], no_tanks)
+        self.assertEqual(len(added), 41)
+        self.assertTrue(raid_types.is_separate(plan["raid_type"]))
+
+    def test_raid_is_found_in_the_event_details(self):
+        raids = config()["raids"]
+        for event, expected in (
+            (dict(title="Tuesday raid", description="**Hyjal Summit**, bring pots"), "20"),
+            (dict(title="Raid night", description="Barrow Deeps, need 20 players online"), "10"),
+            (dict(title="Raid night", description="This is a 20-man, be on time"), "20"),
+            (dict(title="Raid night", description="Onyxia in 20 man splits"), "40"),
+            (dict(title="Raid night", description="Hyjal, then Onyxia after"), "20"),
+            (dict(title="Hyjal tonight"), "20"),
+            (dict(title="Barrow run", description="Hyjal is on Sunday"), "10"),
+            (
+                dict(
+                    title="Raid night",
+                    description="Kill bosses, collect loot",
+                    channelName="dec-22-tues-9pm-est-20s",
+                ),
+                "20",
+            ),
+            (dict(title="Raid night", description="Barrow or Hyjal", channelName="ony_run"), "40"),
+        ):
+            self.assertEqual(rh.raid_of(event, raids), expected, event)
+        for event in (
+            dict(title="Raid night"),
+            dict(title="Raid night", description="Barrow or Hyjal, we vote. Ceremony at 9"),
+            dict(title="Raid night", description=None, channelName="dec-22-tues"),
+        ):
+            with self.assertRaisesRegex(rh.RaidHelperError, "title or description"):
+                rh.raid_of(event, raids)
+        event = dict(id="1", title="Raid night", date="22-12-2026", description="Hyjal", signUps=[])
+        _, summary, _ = rh.events_to_rows([event], config())
+        self.assertIn("raid found in the description", summary[-1])
+
+    def test_app_asks_which_raid_an_unclear_event_is_for(self):
+        """Through the real background process: ask, run again, remember, forget."""
+        import time
+
+        try:
+            import tkinter as tk
+
+            from raid_choice_ui import RaidChoiceDialog
+            from raid_gui import RaidApp
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+
+        def pump(app):
+            deadline = time.monotonic() + 60
+            while app.running and time.monotonic() < deadline:
+                app.handle_messages()
+                root.update()
+                time.sleep(0.02)
+            self.assertFalse(app.running)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = []
+            for i, day in ((71, "22-12-2026"), (72, "27-12-2026")):
+                path = Path(tmp) / f"{i}.json"
+                signup = dict(name="Ana", userId="9" * 18, className="Mage", specName="Fire")
+                event = dict(
+                    id=str(i),
+                    title="Raid night",
+                    date=day,
+                    description="Bring pots",
+                    channelName="raids",
+                    signUps=[dict(signup, roleName="DPS")],
+                )
+                path.write_text(json.dumps(event))
+                refs.append(str(path))
+            try:
+                app = RaidApp(root)
+                app.clear_events()
+                app.event_text.insert("1.0", "\n".join(refs))
+                done, failed = mock.Mock(), mock.Mock()
+                with (
+                    mock.patch("raid_choice_ui.ask_raids", return_value=None) as ask,
+                    mock.patch("raid_gui.messagebox.showerror") as error,
+                ):
+                    # Cancelling keeps everything as it was.
+                    app.load_team_signups(done=done, failed=failed)
+                    pump(app)
+                    self.assertEqual([e["id"] for e in ask.call_args.args[1]], ["71", "72"])
+                    self.assertEqual(ask.call_args.args[1][0]["description"], "Bring pots")
+                    failed.assert_called_once()
+                    done.assert_not_called()
+                    self.assertEqual(app.raid_choices, {})
+                    self.assertIn("Cancelled", app.status.get())
+
+                    # The picks are used at once and remembered for the next load.
+                    ask.return_value = {"71": "20", "72": "40"}
+                    app.load_team_signups(done=done, failed=failed)
+                    pump(app)
+                    done.assert_called_once()
+                    self.assertEqual(set(app.team_base[0]["event_sources"]), {"n1_20", "n2_40"})
+                    self.assertEqual(app.team_base[1], app.request())
+                    app.load_team_signups(done=done, failed=failed)
+                    pump(app)
+                    self.assertEqual((done.call_count, ask.call_count), (2, 2))
+                    error.assert_not_called()
+
+                    # Clear forgets them, and a pick that cannot work is not remembered.
+                    app.clear_events()
+                    self.assertEqual(app.raid_choices, {})
+                    second = Path(refs[1])
+                    second.write_text(second.read_text().replace("27-12", "22-12"))
+                    app.event_text.insert("1.0", "\n".join(refs))
+                    ask.return_value = {"71": "20", "72": "20"}
+                    app.load_team_signups(done=done, failed=failed)
+                    pump(app)
+                    error.assert_called_once()
+                    self.assertEqual(app.raid_choices, {})
+
+                events = ask.call_args.args[1]
+                dialog = RaidChoiceDialog(root, events, app.cfg["raids"])
+                self.assertEqual(str(dialog.ok["state"]), "disabled")
+                dialog.choices["71"].set("10")
+                dialog.update()
+                self.assertEqual(str(dialog.ok["state"]), "disabled")
+                dialog.choices["72"].set("40")
+                dialog.update()
+                self.assertEqual(str(dialog.ok["state"]), "normal")
+                root.update()
+                dialog.accept()
+                self.assertEqual(dialog.result, {"71": "10", "72": "40"})
+            finally:
+                root.destroy()
+
+    def test_any_day_of_the_week(self):
+        import raid_types
+
+        c = config()
+        c["solver"].update(time_limit_seconds=2, workers=2)
+        self.assertEqual(
+            list(raid_types.night_keys(c).items()),
+            list(
+                zip(("n1", "n1b", "n1c", "n1d", "n1e", "n2", "n2g"), raid_types.WEEK, strict=True)
+            ),
+        )
+
+        def event(i, title, day, count):
+            specs = [("Protection", "Tanks", "Warrior")] * 3 + [("Holy", "Healers", "Priest")] * 7
+            specs += [("Fire", "DPS", "Mage")] * 40
+            return dict(
+                id=str(i),
+                title=title,
+                date=day,
+                signUps=[
+                    dict(name=f"P{k}", userId=str(10**17 + k), className=x, specName=s, roleName=r)
+                    for k, (s, r, x) in enumerate(specs[:count])
+                ],
+            )
+
+        core = event(1, "Hyjal 20 Man", "22-12-2026", 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            for day, key, name in (
+                ("24-12-2026", "n1c", "Thursday"),
+                ("28-12-2026", "n2g", "Monday"),
+            ):
+                refs = []
+                for ev in (core, event(2, "Onyxia", day, 39)):
+                    path = Path(tmp) / f"{ev['id']}.json"
+                    path.write_text(json.dumps(ev))
+                    refs.append(str(path))
+                pug = dict(
+                    name="Pug",
+                    role="dps",
+                    **{"class": "mage"},
+                    spec="fire",
+                    availability=["any_40"],
+                )
+                request = dict(config=c, events=refs, recruits=[pug])
+                result = run(request)
+                running = {(r["night"], r["raid_type"]) for r in result["rosters"] if r["members"]}
+                self.assertIn((name, "40"), running)  # full only thanks to the PUG
+                # Barrow Deeps and Hyjal are not shown as cancelled on the Onyxia-only day.
+                self.assertEqual(
+                    [r["raid_type"] for r in result["rosters"] if r["night_key"] == key], ["40"]
+                )
+                self.assertTrue(RosterEditor(result, request).bench(key) == [])
+                self.assertEqual(list(result["night_names"]), sorted(result["night_names"]))
+                # Parse Night in Onyxia finds the day by itself.
+                mode = dict(enabled=True, night="any", raid_type="40", weight=10)
+                fitted = raid_types.for_events(dict(c, parse_night=mode), result["event_sources"])
+                self.assertEqual(fitted["parse_night"]["night"], key)
+
+    def event(self, i, title, day, count, tanks=3):
+        kinds = [("Protection", "Tanks", "Warrior")] * tanks
+        kinds += [("Holy", "Healers", "Priest")] * (2 * tanks)
+        kinds += [("Fire", "DPS", "Mage")] * 40
+        return dict(
+            id=str(i),
+            title=title,
+            date=day,
+            signUps=[
+                dict(name=f"P{k}", userId=str(10**17 + k), className=c, specName=s, roleName=r)
+                for k, (s, r, c) in enumerate(kinds[:count])
+            ],
+        )
+
+    def solve_events(self, events, **request):
+        c = config()
+        c["solver"].update(time_limit_seconds=6, workers=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = []
+            for ev in events:
+                path = Path(tmp) / f"{ev['id']}.json"
+                path.write_text(json.dumps(ev))
+                refs.append(str(path))
+            request = dict(config=c, events=refs, **request)
+            return run(request), request
+
+    def test_two_nights_only_when_the_title_says_so(self):
+        tuesday, monday = date(2026, 12, 22), date(2026, 12, 28)
+        for title, expected in (
+            ("Hyjal Tuesday/Wednesday 20 Man", [1]),
+            ("Hyjal Tues & Thurs", [2]),
+            ("Hyjal tue-wed", [1]),
+            ("Hyjal 20 man, two nights", [1]),
+            ("Hyjal (2-night)", [1]),
+            ("Hyjal 20 Man", []),
+            ("Tuesday Hyjal", []),
+            ("Wednesday Hyjal", []),
+            ("Monolith Sunwell Frigate 20 Man", []),
+            ("Hyjal 20 Man 2 tanks", []),
+        ):
+            self.assertEqual(rh.later_nights(title, tuesday), (expected, True), title)
+        self.assertEqual(rh.later_nights("Hyjal Wed/Thu", tuesday), ([1], False))
+        # The night after Monday belongs to the next lockout week.
+        sources = {}
+        rh.events_to_rows(
+            [self.event(1, "Hyjal Mon/Tue", "28-12-2026", 3)], config(), event_sources=sources
+        )
+        self.assertEqual(list(sources), ["n2g_20"])
+        self.assertNotIn("later_nights", sources["n2g_20"])
+        self.assertEqual(monday.weekday(), 0)
+
+    def test_any_raid_can_be_on_any_day(self):
+        events = [
+            self.event(1, "Barrow Deeps 10 Man", "24-12-2026", 10),
+            self.event(2, "Hyjal 20 Man", "26-12-2026", 21),
+        ]
+        result, request = self.solve_events(events)
+        running = {(r["night"], r["raid_type"]) for r in result["rosters"] if r["members"]}
+        self.assertEqual(running, {("Thursday", "10"), ("Saturday", "20")})
+        # Only this week's raids are listed: nothing on Tuesday or Sunday.
+        self.assertEqual({r["night"] for r in result["rosters"]}, {"Thursday", "Saturday"})
+        self.assertGreaterEqual(result["metrics"]["both"], 9)
+        self.assertEqual(RosterEditor(result, request).current["structural_warnings"], [])
+
+    def test_second_night_blocks_other_raids(self):
+        from raid_attendance import export_snapshot, rotation_credits
+        from raid_attendance_view import week_raids
+
+        def week(title):
+            return [
+                self.event(1, title, "22-12-2026", 34, tanks=5),
+                self.event(2, "Barrow Deeps 10 Man", "23-12-2026", 34, tanks=5),
+            ]
+
+        one, _ = self.solve_events(week("Hyjal 20 Man"))
+        self.assertEqual(one["clashes"], [])
+        self.assertGreater(one["metrics"]["both_possible"], 0)
+        two, request = self.solve_events(week("Hyjal Tuesday/Wednesday 20 Man"))
+        self.assertEqual(two["clashes"], [["n1_20", "n1b_10"]])
+        self.assertEqual((two["metrics"]["both"], two["metrics"]["both_possible"]), (0, 0))
+        seats = self.seats(two)
+        self.assertFalse(seats["n1", "20", 1] & seats["n1b", "10", 1])
+        hyjal = next(r for r in two["rosters"] if r["raid_type"] == "20")
+        self.assertEqual(hyjal["night"], "Tuesday/Wednesday")
+        # The editor refuses to give someone both, and history knows why they were out.
+        editor = RosterEditor(two, request)
+        benched = set(editor.bench("n1b"))
+        self.assertFalse(benched & seats["n1", "20", 1])
+        doubled = deepcopy(two)
+        doubled["event_sources"]["n1_20"].pop("later_nights")
+        loose = RosterEditor(doubled, request)
+        self.assertTrue(set(loose.bench("n1b")) & seats["n1", "20", 1])
+        wk, snap = export_snapshot(two)
+        self.assertEqual(snap["events"]["n1_20"]["later_nights"], {"n1b": 1})
+        history = {"weeks": {wk: snap}}
+        barrow = next(r for r in week_raids(history, wk) if r["raid_type"] == "10")
+        self.assertEqual(len(barrow["bench"]), 4)  # 34 signups for 30 seats
+        credits = rotation_credits(history, "2026-12-29", ("10", "20", "40"))
+        self.assertFalse([c for c in credits.values() if c.get("both")])
+
+    def test_onyxia_only_clashes_with_a_second_night_at_the_same_time(self):
+        import raid_types
+
+        def rules(start):
+            return raid_types.for_events(
+                config(),
+                {
+                    "n1_20": dict(date="2026-12-22", start=1000, later_nights={"n1b": 1}),
+                    "n1b_40": dict(date="2026-12-23", start=start),
+                },
+            )
+
+        self.assertEqual(rules(1000 + 86400)["clashes"], [["n1_20", "n1b_40"]])
+        self.assertEqual(rules(5000 + 86400)["clashes"], [])
+        self.assertEqual(len(raid_types.solve_together(rules(1000 + 86400))), 1)
+        self.assertEqual(len(raid_types.solve_together(rules(5000 + 86400))), 2)
+
+    def test_pug_days(self):
+        import raid_types
+
+        base = dict(role="dps", **{"class": "mage"}, spec="fire")
+        sources = {"n1c_10": {}, "n1e_10": {}, "n1_20": {}}
+        rows = validate_recruits(
+            [
+                dict(base, name="A", availability=["any_10"]),
+                dict(base, name="B", availability=["n1e_10", "n1_20"]),
+            ],
+            [],
+            sources,
+        )
+        yes = [{k for k, v in r.items() if v == "yes" and k in sources} for r in rows]
+        self.assertEqual(yes, [{"n1c_10", "n1e_10"}, {"n1e_10", "n1_20"}])
+        with self.assertRaises(ValueError):
+            validate_recruits([dict(base, name="C", availability=["bad"])], [], sources)
+        text = raid_types.availability_text(config(), ["n1_20", "n1b_20", "any_40"])
+        self.assertEqual(text, "Hyjal Summit (Tue, Wed), Onyxia (any day)")
+
+    def test_summary_counts_unique_signups_and_raids_per_player(self):
+        from raid_reporting import players_by_raid_count, players_signed_up
+
+        events = [
+            self.event(1, "Hyjal 20 Man", "22-12-2026", 26),
+            self.event(2, "Barrow Deeps 10 Man", "24-12-2026", 12),
+            self.event(3, "Onyxia", "26-12-2026", 39),
+        ]
+        pug = dict(name="Pug", role="dps", **{"class": "mage"}, spec="fire")
+        result, _ = self.solve_events(events, recruits=[dict(pug, availability=["any_40"])])
+        # Everyone is one person, however many events they signed up for; the PUG is not one.
+        self.assertEqual(players_signed_up(result), 39)
+        per_player = Counter(
+            m["player_id"] for r in result["rosters"] if not r["cancelled"] for m in r["members"]
+        )
+        counts = players_by_raid_count(result)
+        self.assertEqual(counts, [sum(n == k for n in per_player.values()) for k in (1, 2, 3)])
+        self.assertEqual(sum(n * k for n, k in zip(counts, (1, 2, 3), strict=True)), 70)
+        self.assertGreater(counts[2], 0)
+        self.assertEqual(sum(counts), 40)  # the PUG has a seat
+        # Raids that are not running do not count.
+        for r in result["rosters"]:
+            r["cancelled"] = True
+        self.assertEqual(players_by_raid_count(result), [0, 0, 0])
+
+    def test_once_per_week(self):
+        result, _ = self.build(self.rows(45, n1_40="yes", n2_40="yes"), split=20, limit=15)
+        seats = list(self.seats(result).values())
+        self.assertEqual([len(s) for s in seats], [20, 20])
+        self.assertFalse(seats[0] & seats[1])
+
+    def test_split_size_limits(self):
+        import raid_types
+
+        self.assertEqual(raid_types.split_size(" 20 "), 20)
+        for bad in ("", "abc", "5", "41", "-3"):
+            with self.assertRaisesRegex(ValueError, "6 to 40"):
+                raid_types.split_size(bad)
+        for size in range(6, 41):
+            rules = raid_types.onyxia_rules(size)
+            self.assertLessEqual(rules["min_tanks"] + rules["min_healers"] + rules["min_dps"], size)
+
+    def test_attendance_is_tracked_apart_from_the_other_raids(self):
+        from raid_attendance import export_snapshot, rotation_awards, rotation_credits
+        from raid_attendance_view import (
+            separate_raids,
+            week_raids,
+            week_single_raid,
+            week_unrostered,
+        )
+
+        rows = self.rows(45, n1_40="yes")
+        uid = "1234567890123456{:02d}".format  # only Discord identities are recorded
+        for i, r in enumerate(rows, 1):
+            r["player"] = uid(i)
+            if i <= 20:
+                r["n1_20"] = "yes"
+        result, _ = self.build(rows, [("n1_20", 1000), ("n1_40", 9000)])
+        week, snap = export_snapshot(result)
+        history = {"weeks": {week: snap}}
+        self.assertEqual(separate_raids(history, week), ["40"])
+        missed = {p["player_id"] for p in result["players"] if not p["separate"]["40"]}
+        listed = week_unrostered(history, week, separate="40")
+        self.assertEqual({p["name"] for p in listed}, {f"P{int(pid[-2:])}" for pid in missed})
+        self.assertEqual({p["raids"] for p in listed}, {"Onyxia"})
+        self.assertEqual(week_unrostered(history, week), [])  # the other 25 only wanted Onyxia
+        self.assertFalse(
+            [p for p in week_single_raid(history, week) if "Onyxia" in json.dumps(p, default=str)]
+        )
+        self.assertTrue(any(r["raid_type"] == "40" for r in week_raids(history, week)))
+        credits = rotation_credits(history, "2026-12-29", ("10", "20", "40"))
+        self.assertEqual({pid for pid, c in credits.items() if c.get("40")}, missed)
+        for pid in missed:
+            self.assertNotIn("both", credits[pid])
+        awards = rotation_awards(
+            {"40": 2, "20": 1, "both": 1},
+            {"bench_rotation_40": 40, "bench_rotation_20": 20, "bench_rotation_both": 25},
+            {"40"},
+            ("10", "20", "40"),
+        )
+        self.assertEqual({k: v for k, v in awards.items() if v}, {"bench_rotation_40": 80})
+
+    def test_team_roster_brings_its_split_size_along(self):
+        import raid_team as team
+        import raid_types
+
+        rows = self.rows(45, n1_40="yes")
+        result, request = self.build(rows, [("n1_40", 9000)], split=20)
+        doc = team.build_proposal(RosterEditor(result, request), "Ana")
+        self.assertEqual(doc["onyxia_split"], 20)
+        self.assertEqual(doc["events"]["n1_40"]["start"], 9000)
+        whole, whole_request = self.build(rows, [("n1_40", 9000)])
+        fitted = team.with_onyxia(whole, whole_request, doc)
+        self.assertEqual(raid_types.onyxia_split(fitted[1]["config"]), 20)
+        self.assertIsNone(raid_types.onyxia_split(whole_request["config"]))
+        editor = RosterEditor(*fitted)
+        report = team.import_proposal(editor, doc, "x.json")
+        self.assertEqual((report["placed"], report["notes"]), (40, []))
+        for bad in (3, "20", True):
+            with self.assertRaisesRegex(team.TeamError, "split size"):
+                team.validate_proposal(dict(doc, onyxia_split=bad))
+
+    def test_parse_night_can_target_onyxia_splits(self):
+        import raid_parse
+
+        c = config()
+        c["parse_night"] = dict(
+            enabled=True, night="n1", raid_type="40", metric="median", weight=100
+        )
+        self.assertTrue(raid_parse.settings(c))
+        import raid_types
+
+        self.assertTrue(raid_parse.settings(raid_types.with_onyxia(c, 20)))
+
+    def test_setup_splits_controls(self):
+        try:
+            import tkinter as tk
+
+            from raid_gui import RaidApp
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as e:
+            self.skipTest(f"No graphical display: {e}")
+        try:
+            app = RaidApp(root)
+            app.event_text.delete("1.0", "end")
+            app.event_text.insert("1.0", "123456789012345678")
+            self.assertFalse(app.onyxia_splits.get())
+            self.assertEqual(str(app.onyxia_raiders_entry["state"]), "disabled")
+            self.assertEqual(app.request()["config"]["raids"]["40"]["size"], 40)
+            self.assertEqual(app.onyxia_raiders.get(), "30")
+            app.onyxia_splits.set(True)
+            self.assertEqual(str(app.onyxia_raiders_entry["state"]), "normal")
+            app.onyxia_raiders.set("25")
+            rules = app.request()["config"]["raids"]["40"]
+            self.assertEqual((rules["size"], rules["min_tanks"], rules["min_healers"]), (25, 2, 4))
+            app.onyxia_raiders.set("4")
+            with self.assertRaisesRegex(ValueError, "Onyxia splits"):
+                app.request()
+            app.onyxia_splits.set(False)
+            self.assertEqual(app.request()["config"]["raids"]["40"]["size"], 40)
+            self.assertEqual(app.cfg["raids"]["40"]["size"], 40)
+        finally:
+            root.destroy()
+
+
+class RaidLeads(unittest.TestCase):
+    """A raid lead in every raid: profile flag, schedule, editor."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+
+    def uid(self, i):
+        return str(10**17 + i)
+
+    def leads_in(self, result):
+        return [
+            sum(m["raid_lead"] for m in r["members"])
+            for r in result["rosters"]
+            if not r["cancelled"]
+        ]
+
+    def test_profile_flag_is_saved_and_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "p.json"
+            store = ProfileStore(path)
+            record = dict(
+                row(1, "dps", "mage", "fire"), player=self.uid(1), profile_id_stable="yes"
+            )
+            store.observe([record], "raid-helper", config()["nights"], config()["raids"])
+            fields = dict(label="", notes="", confirmed={})
+            self.assertEqual(store.raid_lead_ids("raid-helper"), [])
+            store.update("raid-helper", self.uid(1), **fields, raid_lead=True)
+            store.update("raid-helper", self.uid(1), **fields)  # other edits keep it
+            self.assertEqual(ProfileStore(path).raid_lead_ids("raid-helper"), [self.uid(1)])
+            with self.assertRaisesRegex(ValueError, "raid lead"):
+                store.update("raid-helper", self.uid(1), **fields, raid_lead="yes")
+            doc = json.loads(path.read_text())
+            doc["profiles"]["raid-helper"][self.uid(1)]["raid_lead"] = "yes"
+            path.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "raid lead"):
+                ProfileStore(path)
+            # Profiles from before the flag existed still load.
+            del doc["profiles"]["raid-helper"][self.uid(1)]["raid_lead"]
+            path.write_text(json.dumps(doc))
+            self.assertEqual(ProfileStore(path).raid_lead_ids("raid-helper"), [])
+
+    def test_leads_are_spread_over_the_raids(self):
+        events = [self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 34, tanks=6)]
+        leads = [self.uid(i) for i in (30, 31, 32)]  # three interchangeable mages
+        result, request = self.solve_events(events, raid_lead_ids=leads)
+        self.assertEqual(self.leads_in(result), [1, 1, 1])
+        editor = RosterEditor(result, request)
+        self.assertEqual(editor.current["points"]["raid_lead"], 15000)
+        self.assertAlmostEqual(editor.current["score"], result["stats"][-1]["score"], delta=1)
+
+    def test_a_lead_beats_signup_priority(self):
+        # Unused, the feature changes nothing and says nothing.
+        result, _ = self.solve_events([self.event(1, "Hyjal 20 Man", "22-12-2026", 40)])
+        self.assertEqual(self.leads_in(result), [0])
+        self.assertFalse(result["raid_leads_in_use"])
+        # The only lead is tentative (worth 0 instead of 1,500 points) and still gets in.
+        late = self.event(1, "Hyjal 20 Man", "22-12-2026", 40, tanks=3)
+        late["signUps"][-1]["className"] = "Tentative"
+        result, _ = self.solve_events([late], raid_lead_ids=[late["signUps"][-1]["userId"]])
+        self.assertEqual(self.leads_in(result), [1])
+        # Without any lead among the signups every raid still runs, with a notice.
+        barrow = self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 34, tanks=6)
+        result, request = self.solve_events([barrow], raid_lead_ids=["9" * 18])
+        self.assertEqual(self.leads_in(result), [0, 0, 0])
+        warnings = RosterEditor(result, request).current["warnings"]
+        self.assertEqual(sum("no raid lead" in w for w in warnings), 3)
+        from raid_reporting import lead_text, readable_report
+
+        self.assertEqual(readable_report(result).count(": no raid lead"), 3)
+        self.assertEqual(lead_text(result, result["rosters"][0]), "No raid lead")
+
+    def edited(self):
+        events = [self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 24, tanks=4)]
+        leads = [self.uid(i) for i in (20, 21)]
+        editor = RosterEditor(*self.solve_events(events, raid_lead_ids=leads))
+        where = {p: k for k, ms in editor.layout.items() for p, _ in ms if p in leads}
+        self.assertEqual(len({k[1] for k in where.values()}), 2)
+        return editor, leads, where
+
+    def test_moving_the_last_lead_out_needs_approval(self):
+        from raid_editor import RaidLeadRemoved
+
+        editor, (a, b), where = self.edited()
+        bench = ("n1", None, None)
+        before = deepcopy(editor.layout)
+        # Swapping the only lead with a benched player.
+        spare = next(
+            p for p in editor.bench("n1") if editor.by_id[p].role == "dps" and p not in (a, b)
+        )
+        with self.assertRaisesRegex(RaidLeadRemoved, "Tuesday / Barrow Deeps") as caught:
+            editor.move(a, where[a], bench, spare)
+        self.assertEqual(len(caught.exception.raids), 1)
+        self.assertEqual(editor.layout, before)
+        # Swapping one lead for the other leaves both raids with one.
+        editor.move(a, where[a], where[b], b)
+        self.assertEqual(len(editor.with_lead(editor.layout)), 2)
+        editor.undo()
+        # Another party of the same raid is not leaving it.
+        n, rid, g = where[a]
+        other = (n, rid, 1 - g)
+        swap = next(p for p, r in editor.layout[other] if r == "dps")
+        editor.move(a, where[a], other, swap)
+        editor.undo()
+        editor.move(a, where[a], bench, spare, allow_no_lead=True)
+        self.assertEqual(len(editor.with_lead(editor.layout)), 1)
+        self.assertEqual(sum("no raid lead" in w for w in editor.current["warnings"]), 1)
+        # The raid has none now, so further moves there do not ask again.
+        editor.move(a, bench, where[a], spare)
+        self.assertEqual(editor.layout.keys(), before.keys())
+        self.assertEqual(len(editor.with_lead(editor.layout)), 2)
+        applied = editor.result()
+        self.assertEqual(sorted(applied["planning_raid_lead_ids"]), sorted([a, b]))
+        self.assertTrue(applied["raid_leads_in_use"])
+
+    def test_the_window_asks_before_the_move(self):
+        try:
+            from raid_editor_ui import move_with_confirmation
+        except ImportError as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        editor, (a, _), where = self.edited()
+        bench = ("n1", None, None)
+        before = deepcopy(editor.layout)
+        spare = next(p for p in editor.bench("n1") if editor.by_id[p].role == "dps")
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=False) as ask:
+            self.assertFalse(move_with_confirmation(editor, (where[a], a), (bench, spare), None))
+            self.assertEqual(editor.layout, before)
+            self.assertIn("raid lead", ask.call_args.args[1])
+            ask.return_value = True
+            self.assertTrue(move_with_confirmation(editor, (where[a], a), (bench, spare), None))
+        self.assertEqual(len(editor.with_lead(editor.layout)), 1)
+
+
+class AutomaticRaidLeads(unittest.TestCase):
+    """Whoever posted a signup, or is named in it as a leader, is a raid lead."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+    ana, ben, will = "1" * 18, "2" * 18, "3" * 18
+
+    def uid(self, i):
+        return str(10**17 + i)
+
+    def test_leaders_named_in_the_text(self):
+        from raid_leads import Names, named_leaders
+
+        ana, ben, will, other = self.ana, self.ben, self.will, "9" * 18
+        names = Names(
+            [(ana, "Ana"), (ben, "Ben / Benny"), (will, "Will"), ("4" * 18, "Cy"), ("5" * 18, "Cy")]
+        )
+        for text, expected in (
+            ("**Raid Leader:** Ana", [ana]),
+            ("RL: Ana, Ben (tank) and Will", [ana, ben, will]),
+            ("Raid lead Ana will organise, Ben brings flasks", [ana]),
+            ("The raid lead will post loot", []),
+            (f"Led by <@!{other}> & Will", [other, will]),
+            ("Raid leaders:\n- Ana\n- Ben\nWill brings flasks\nBring food", [ana, ben, will]),
+            ("Raid leaders:\n- Ana\nBring flasks\nBen", [ana]),
+            ("\U0001f525 Raid Lead \U0001f525 Ana", [ana]),
+            ("Tank lead: Ana\nLoot lead: Ben\nLead healer: Will", []),
+            ("Leader: Cy", []),  # two people have that name
+            ("Ana (RL)", [ana]),
+            ("Ben is leading, Ana tanks", [ben]),
+            ("Hyjal 20 Man with Ana", []),
+            ("Anabel leads: bring food", []),
+        ):
+            self.assertEqual(named_leaders(text, names), expected, text)
+
+    def test_poster_and_co_leaders_in_any_shape(self):
+        from raid_leads import leaders_of
+
+        people = [(self.ana, "Ana"), (self.ben, "Ben")]
+        posted = [dict(id=self.ana, why="posted")]
+        for event in (
+            dict(leaderId=self.ana, leaderName="Someone"),
+            dict(leaderId=int(self.ana)),
+            dict(leaderName="Ana"),
+            dict(creator=self.ana),
+            dict(creator=dict(id=self.ana, name="x")),
+        ):
+            self.assertEqual(leaders_of(event, people), posted, event)
+        for co in (self.ben, [self.ben], [dict(id=self.ben)], "Ben", ["Ben"], f"<@{self.ben}>"):
+            self.assertEqual(
+                leaders_of(dict(leaderId=self.ana, coLeaders=co, description="RL: Ana"), people),
+                [*posted, dict(id=self.ben, why="named")],
+            )
+        self.assertEqual(leaders_of(dict(title="Hyjal", coLeaders=None), people), [])
+
+    def test_first_build_already_uses_them(self):
+        event = self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 34, tanks=6)
+        event["leaderId"] = self.uid(30)
+        event["description"] = f"Raid leads: <@{self.uid(31)}>, {event['signUps'][-2]['name']}"
+        result, _ = self.solve_events([event])
+        self.assertEqual(
+            result["planning_raid_lead_ids"],
+            sorted([self.uid(30), self.uid(31), event["signUps"][-2]["userId"]]),
+        )
+        self.assertEqual(
+            [
+                sum(m["raid_lead"] for m in r["members"])
+                for r in result["rosters"]
+                if not r["cancelled"]
+            ],
+            [1, 1, 1],
+        )
+        self.assertIn("posted it", " ".join(result["summary"]))
+        # An officer's "no" wins.
+        result, _ = self.solve_events([event], not_raid_lead_ids=[self.uid(30)])
+        self.assertNotIn(self.uid(30), result["planning_raid_lead_ids"])
+
+    def test_shared_signups_keep_the_leaders(self):
+        from raid_leads import detected
+        from raid_team import event_summary
+
+        source = dict(event_id="1", title="Hyjal", leaders=[dict(id=self.ana, why="posted")])
+        for sources in ({"n1_20": source}, event_summary({"n1_20": source})):
+            self.assertEqual(detected(sources), {self.ana: 'Posted the signup "Hyjal"'})
+        self.assertNotIn("leaders", event_summary({"n1_20": dict(event_id="1")})["n1_20"])
+
+    def test_an_officers_choice_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "p.json"
+            store = ProfileStore(path)
+            rows = [
+                dict(row(i, "dps", "mage", "fire"), player=self.uid(i), profile_id_stable="yes")
+                for i in (1, 2)
+            ]
+            store.observe(rows, "raid-helper", config()["nights"], config()["raids"])
+            one, two, unknown = self.uid(1), self.uid(2), self.uid(3)
+            why = {one: "Posted", two: "Named", unknown: "Posted"}
+            self.assertEqual(store.mark_raid_leads("raid-helper", why), [one, two])
+            self.assertEqual(store.mark_raid_leads("raid-helper", why), [])
+            fields = dict(label="", notes="", confirmed={})
+            store.update("raid-helper", one, **fields, raid_lead=False)
+            store.update("raid-helper", two, **fields, raid_lead=True)  # saved without a change
+            store = ProfileStore(path)
+            self.assertEqual(store.not_raid_lead_ids("raid-helper"), [one])
+            self.assertEqual(store.mark_raid_leads("raid-helper", why), [])
+            self.assertEqual(store.raid_lead_ids("raid-helper"), [two])
+            self.assertEqual(store.data["raid-helper"][two]["raid_lead_reason"], "Named")
+            store.update("raid-helper", one, **fields, raid_lead=True)
+            self.assertEqual(store.not_raid_lead_ids("raid-helper"), [])
+
+    def test_app_ticks_the_profiles_after_a_build(self):
+        try:
+            import tkinter as tk
+
+            from player_profiles_ui import ProfilesDialog
+            from raid_gui import RaidApp
+
+            root = tk.Tk()
+        except (ImportError, tk.TclError) as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            event = self.event(1, "Hyjal 20 Man", "22-12-2026", 24, tanks=3)
+            event["leaderId"] = self.uid(20)
+            result, request = self.solve_events([event])
+            app = RaidApp(root)
+            with tempfile.TemporaryDirectory() as tmp:
+                app.profile_store = ProfileStore(Path(tmp) / "p.json")
+                app.install_result(result, request)
+                self.assertEqual(app.profile_store.raid_lead_ids("raid-helper"), [self.uid(20)])
+                self.assertIn("New raid leads", app.status.get())
+                # The finished schedule still counts as built with the current profiles.
+                self.assertEqual(
+                    request["raid_lead_ids"], app.profile_store.raid_lead_ids("raid-helper")
+                )
+                app.install_result(result, request, "again")
+                self.assertEqual(app.status.get(), "again")
+                dialog = ProfilesDialog(app)
+                dialog.refresh(("raid-helper", self.uid(20)))
+                root.update()
+                self.assertIn("Ticked automatically: posted", dialog.lead_text.get())
+                dialog.raid_lead.set(False)
+                dialog.save()
+                self.assertEqual(app.profile_store.not_raid_lead_ids("raid-helper"), [self.uid(20)])
+                self.assertNotIn("automatically", dialog.lead_text.get())
+                dialog.close()
+        finally:
+            root.destroy()
+
+
+class EveryEditIsPossible(unittest.TestCase):
+    """The editor warns about a broken rule, but never refuses the change."""
+
+    def make(self, second_sunday=False, **request):
+        # Tuesday: players 0-9 in a full Barrow Deeps, 10-15 benched.
+        # Sunday: 14 and 20-28 (and 30-39 in a second group with second_sunday).
+        base = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] + [("dps", "mage", "fire")] * 6
+        extra = [
+            ("tank", "paladin", "protection"),
+            ("tank", "warrior", "protection"),
+            ("healer", "druid", "restoration"),
+            ("healer", "paladin", "holy"),
+            ("dps", "mage", "fire"),
+            ("dps", "rogue", "combat"),
+        ]
+        rows = [row(i, *who, n1_10="yes") for i, who in enumerate(base)]
+        rows += [row(10 + i, *who, n1_10="yes") for i, who in enumerate(extra)]
+        rows[14]["n2_10"] = "yes"
+        sunday = [*range(20, 29), 14]
+        rows += [row(20 + i, *who, n2_10="yes") for i, who in enumerate(base[:9])]
+        groups = [("n1", 1, range(10)), ("n2", 1, sunday)]
+        if second_sunday:
+            rows += [row(30 + i, *who, n2_10="yes") for i, who in enumerate(base)]
+            groups.append(("n2", 2, range(30, 40)))
+        roles = {r["player"]: r["role"] for r in rows}
+        for r in rows:
+            r["profile_id_stable"] = "yes"
+        rosters = []
+        for n, number, ids in groups:
+            members = [dict(player_id=str(i), role=roles[str(i)]) for i in ids]
+            parties = [
+                dict(number=1, members=members[:5]),
+                dict(number=2, members=members[5:]),
+            ]
+            rosters.append(
+                dict(
+                    night_key=n,
+                    raid_type="10",
+                    run=number,
+                    size=10,
+                    cancelled=False,
+                    groups=parties,
+                )
+            )
+        sources = {
+            "n1_10": dict(event_id="1", title="Barrow", date="2026-12-22"),
+            "n2_10": dict(event_id="2", title="Barrow", date="2026-12-27"),
+        }
+        result = dict(rosters=rosters, planning_rows=rows, event_sources=sources)
+        request = dict(config=config(), cross_role=True, **request)
+        return RosterEditor(result, request), request
+
+    tue, tue2, sun = ("n1", "10", 0), ("n1", "10", 1), ("n2", "10", 0)
+    bench, sunday_bench = ("n1", None, None), ("n2", None, None)
+
+    def warned(self, editor, text, change, *args, **approvals):
+        """The change warns once, leaves the roster alone, and then goes through."""
+        from raid_editor import RuleBroken
+
+        before = deepcopy(editor.layout)
+        with self.assertRaisesRegex(RuleBroken, text):
+            change(*args, **approvals)
+        self.assertEqual(editor.layout, before)
+        change(*args, **approvals, allow_rule_break=True)
+        self.assertNotEqual(editor.layout, before)
+        self.assertRegex(" ".join(editor.current["warnings"]), text)
+
+    def test_attendance_accepts_both_seats(self):
+        from raid_attendance import export_snapshot
+
+        ed, _ = self.make()
+        ed.move("14", self.bench, self.tue, "4", keep_conflicts=True)
+        result = ed.result(allow_problems=True)
+        # Attendance only tracks real Discord IDs.
+        import re
+
+        text = re.sub(
+            r'"player(_id)?": "(\d+)"', r'"player\1": "1000000000000000\2"', json.dumps(result)
+        )
+        _, saved = export_snapshot(json.loads(text))
+        self.assertEqual(
+            [len(r["attendee_ids"]) for r in saved["raids"] if not r["cancelled"]], [10, 10]
+        )
+
+    def test_moves_are_logged_with_their_score_change(self):
+        ed, _ = self.make()
+        self.assertEqual(ed.log, [])
+        start = ed.current["score"]
+        ed.move("4", self.tue, self.bench)
+        ed.move("15", self.bench, self.tue)
+        ed.move("0", self.tue, self.tue2, "5")
+        ed.change_role("2", self.tue, "dps")
+        ed.move("20", self.sun, self.sunday_bench)
+        ed.move("14", self.bench, self.tue2, "6")
+        self.assertEqual(
+            [note for note, *_ in ed.log],
+            [
+                "P4: Tue Barrow 1 → bench",
+                "P15: bench → Tue Barrow 1",
+                "P0 (party 1) ↔ P5 (party 2) in Tue Barrow 1",
+                "P2: healer → dps in Tue Barrow 1",
+                "P20: Sun Barrow 1 → bench",
+                "P14 (bench) ↔ P6 (Tue Barrow 1); P14 left Sun Barrow 1",
+            ],
+        )
+        self.assertEqual(start + sum(change for _, change, _ in ed.log), ed.current["score"])
+        ed.undo()
+        self.assertEqual(len(ed.log), 5)
+        ed.reset()
+        self.assertEqual(ed.log[-1][0], "Reset to the starting roster")
+        self.assertEqual(sum(change for _, change, _ in ed.log), 0)
+
+    def test_swaps_explain_their_score_change(self):
+        ed, _ = self.make()
+        # Two mages who are both signed up: only what really differs is mentioned.
+        ed.by_id["15"].raid_lead = True
+        ed.move("15", self.bench, self.tue, "4")
+        _, change, reasons = ed.log[-1]
+        self.assertEqual(sum(points for points, _ in reasons), change)
+        texts = [text for _, text in reasons]
+        self.assertEqual(reasons[0], (5000, "raid lead gained"))
+        self.assertFalse([t for t in texts if "signup" in t or "has a raid" in t], texts)
+        # A tentative player for an available one: his signup is the reason.
+        ed, _ = self.make()
+        ed.by_id["15"].signup_states["n1", "10"] = "tentative"
+        ed.move("15", self.bench, self.tue, "4")
+        _, change, reasons = ed.log[-1]
+        self.assertEqual(sum(points for points, _ in reasons), change)
+        self.assertIn((-1500, "P4's available signup no longer counts"), reasons)
+        # Every kind of swap adds up, whatever it involves.
+        ed, _ = self.make()
+        pairs = [
+            ("10", self.bench, self.tue, "4"),
+            ("12", self.bench, self.tue2, "5"),
+            ("0", self.tue, self.tue2, "6"),
+            ("20", self.sun, self.tue, "2"),
+            ("21", self.sun, self.bench, "5"),
+        ]
+        for pid, source, target, other in pairs:
+            ed.move(
+                pid,
+                source,
+                target,
+                other,
+                allow_unsigned=True,
+                allow_rule_break=True,
+                resolve_conflicts=True,
+            )
+            _, change, reasons = ed.log[-1]
+            self.assertEqual(sum(points for points, _ in reasons), change, reasons)
+            self.assertTrue(all(points and text for points, text in reasons))
+        # Plain moves and role changes keep their single line.
+        ed.move(ed.layout[self.tue][0][0], self.tue, self.bench, allow_rule_break=True)
+        self.assertEqual(ed.log[-1][2], [])
+
+    def test_buff_reasons_name_the_buff(self):
+        ed, _ = self.make()
+        before, after = deepcopy(ed.current), deepcopy(ed.current)
+        raid = ("n1", "10")
+        before["causes"] = {
+            ("buff_base", raid, "Fortitude"): (40, ""),
+            ("group_buff_base", raid, ("Windfury", 0)): (30, ""),
+        }
+        after["causes"] = {
+            ("buff_base", raid, "Intellect"): (25, ""),
+            ("group_buff_base", raid, ("Windfury", 1)): (20, ""),
+        }
+        self.assertEqual(
+            ed.explain(before, after),
+            [
+                (-40, "raid lost Fortitude"),
+                (-30, "party 1 lost Windfury"),
+                (25, "raid gained Intellect"),
+                (20, "party 2 gained Windfury"),
+            ],
+        )
+
+    def test_long_reasons_are_added_up(self):
+        from raid_editor_ui import MoveList
+
+        reasons = [(10 - i, f"r{i}") for i in range(9)]
+        short = MoveList.shortened(mock.Mock(MAX_REASONS=6), reasons)
+        self.assertEqual(len(short), 6)
+        self.assertEqual(sum(p for p, _ in short), sum(p for p, _ in reasons))
+        self.assertEqual(short[-1][1], "4 smaller changes")
+
+    def test_move_list_grows_before_it_scrolls(self):
+        try:
+            import tkinter as tk
+
+            from raid_editor_ui import MoveList
+
+            root = tk.Tk()
+        except (ImportError, tk.TclError) as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            root.geometry("260x700")
+            moves = MoveList(root, width=25)
+            moves.show([("Nothing changed", 0, [])])
+            root.update()
+            self.assertIn("No score changes", moves.text.get("1.0", "end"))
+            heights = []
+            for count in (1, 3, 60, 3):
+                moves.show([(f"P{i}: bench → Tue Barrow 1", 10 - i * 20, []) for i in range(count)])
+                root.update()
+                heights.append(int(moves.text.cget("height")))
+                self.assertEqual(moves.scrollbar.winfo_ismapped(), count == 60)
+                self.assertEqual(moves.text.yview()[1], 1.0)
+                if count != 60:
+                    self.assertEqual(moves.text.yview()[0], 0.0)
+            self.assertLess(heights[0], heights[1])
+            self.assertEqual((heights[2], heights[3]), (MoveList.MAX_LINES, heights[1]))
+        finally:
+            root.destroy()
+
+    def test_role_limits(self):
+        ed, _ = self.make()
+        limit = ed.instances["10"]["max_tanks"]
+        moves = [("10", "4"), ("11", "5")]
+        have = 2
+        for tank, dps in moves:
+            party = next(k for k, ms in ed.layout.items() if (dps, "dps") in ms)
+            have += 1
+            if have > limit:
+                self.warned(ed, f"{have} tanks", ed.move, tank, self.bench, party, dps)
+            else:
+                ed.move(tank, self.bench, party, dps)
+        self.assertGreater(have, limit)
+        # Moving inside the raid does not make it worse, so nothing is asked again.
+        ed.move("0", self.tue, self.tue2, "6")
+
+    def test_raid_size_is_a_hard_limit(self):
+        ed, _ = self.make()
+        ed.instances["10"] = {**ed.instances["10"], "size": 8}
+        for pid, party in (("4", self.tue), ("5", self.tue2)):
+            ed.layout[party] = [m for m in ed.layout[party] if m[0] != pid]
+        ed.layout[self.sun] = ed.layout[self.sun][:3]
+        before = deepcopy(ed.layout)
+        with self.assertRaisesRegex(ValueError, r"is full \(8 players\)"):
+            ed.move("15", self.bench, self.tue, allow_rule_break=True)
+        self.assertEqual(ed.layout, before)
+        ed.move("15", self.bench, self.tue2, "6")  # a swap keeps the size
+        ed.move("15", self.tue2, self.tue)  # so does changing parties
+        self.assertEqual(len(ed.layout[self.tue]), 5)
+
+    def test_unfinished_raids_do_not_lock_their_players(self):
+        from raid_editor import LOCKED_BENCH_GROUP
+
+        ed, _ = self.make()
+        ed.by_id["4"].avail.add(("n1", "20"))
+        ed.by_id["4"].profiles["n1", "20"] = ("mage", "fire", "dps")
+        self.assertEqual(dict(ed.bench_groups("n1"))[LOCKED_BENCH_GROUP], ["14"])
+        self.assertNotIn("4", ed.bench("n1"))
+        # A complete raid locks; with one seat open it no longer does.
+        ed.move("20", self.sun, self.sunday_bench)
+        groups = dict(ed.bench_groups("n1"))
+        self.assertNotIn(LOCKED_BENCH_GROUP, groups)
+        self.assertIn("14", groups["10-man only"])
+        self.assertIn("In unfinished Sunday", ed.bench_lockout_text("14", "n1"))
+        self.assertNotIn("14", ed.bench("n2"))  # still seated in that raid
+        # Placing him asks nothing and takes him out of the unfinished raid.
+        ed.move("14", self.bench, self.tue, "4")
+        self.assertEqual(ed.seats()["14"], [("n1", "10")])
+        self.assertEqual(ed.dropped, ["P14 left Sunday / Barrow Deeps (10) - Raid 1"])
+        ed.move("20", self.sunday_bench, self.sun)
+        self.assertEqual(ed.dropped, [])
+        ed.undo()
+        ed.undo()  # brings both seats back in one step
+        self.assertEqual(ed.seats()["14"], [("n2", "10")])
+        # Same night: a seat in an unfinished raid leaves the other raid open.
+        self.assertNotIn("4", ed.bench("n1"))
+        ed.move("0", self.tue, self.bench)
+        self.assertIn("4", dict(ed.bench_groups("n1"))["20-man only"])
+
+    def test_leaving_an_unfinished_raid_never_asks(self):
+        # Neither the last raid lead, nor the last player, nor an earlier group matters.
+        ed, _ = self.make(second_sunday=True)
+        ed.by_id["14"].raid_lead = True
+        for party in (self.sun, ("n2", "10", 1)):
+            for pid, _ in list(ed.layout[party]):
+                if pid != "14":
+                    ed.move(pid, party, self.sunday_bench, allow_rule_break=True)
+        with (
+            mock.patch("raid_editor_ui.messagebox.askyesno") as two,
+            mock.patch("raid_editor_ui.messagebox.askyesnocancel") as three,
+        ):
+            from raid_editor_ui import move_with_confirmation, moved_text
+
+            args = (ed, (self.bench, "14"), (self.tue, "4"), None)
+            self.assertTrue(move_with_confirmation(*args))
+            two.assert_not_called()
+            three.assert_not_called()
+        self.assertEqual(ed.seats()["14"], [("n1", "10")])
+        self.assertIn("P14 left Sunday", moved_text(ed.dropped))
+
+    def test_missing_role_also_counts_as_unfinished(self):
+        ed, _ = self.make()
+        self.assertIn(("n2", "10"), ed.complete_raids(ed.layout))
+        ed.change_role("21", self.sun, "dps")
+        self.assertNotIn(("n2", "10"), ed.complete_raids(ed.layout))
+        self.assertIn("14", dict(ed.bench_groups("n1"))["10-man only"])
+
+    def test_any_role_of_the_class(self):
+        ed, _ = self.make()
+        self.assertEqual(ed.roles("2", self.tue), ["healer", "dps"])
+        self.assertEqual(ed.roles("3", self.tue), ["healer", "dps"])
+        self.assertEqual(set(ed.roles("1", self.tue)), {"tank", "healer", "dps"})
+        self.assertEqual(ed.roles("4", self.tue), ["dps"])
+        self.warned(ed, "not a signed or confirmed role", ed.change_role, "1", self.tue, "healer")
+        self.assertEqual(ed.profile("1", self.tue).spec_for_role("healer"), "restoration")
+        # The chosen role stays when only the party changes, and survives Apply.
+        ed.move("1", self.tue, self.tue2, "5")
+        self.assertIn(("1", "healer"), ed.layout[self.tue2])
+        again = RosterEditor(ed.result(allow_problems=True), ed.request)
+        self.assertIn(("1", "healer"), again.layout[self.tue2])
+        with self.assertRaisesRegex(ValueError, "no tank spec"):
+            ed.change_role("4", self.tue, "tank")
+
+    def test_emptying_raids_and_breaking_the_order(self):
+        ed, _ = self.make(second_sunday=True)
+        self.warned(ed, "Earlier 10-man", ed.move, "20", self.sun, self.sunday_bench)
+        ed.move("21", self.sun, self.sunday_bench)  # still broken, not asked again
+        for party in (self.tue, self.tue2):
+            for pid, _ in list(ed.layout[party]):
+                if sum(len(ed.layout[p]) for p in (self.tue, self.tue2)) > 1:
+                    ed.move(pid, party, self.bench)
+        last = ed.layout[self.tue2][0][0]
+        self.warned(ed, "nobody is left", ed.move, last, self.tue2, self.bench)
+
+    def test_benches_of_other_nights(self):
+        ed, _ = self.make()
+        ed.move("4", self.tue, self.bench)
+        ed.move("5", self.tue2, self.sunday_bench)
+        self.assertIn("5", ed.bench("n1"))
+        ed.move("24", self.sun, self.sunday_bench)
+        # Tuesday's bench onto Sunday's raid: not signed up, so it asks and then moves.
+        with self.assertRaisesRegex(ValueError, "did not sign up"):
+            ed.move("15", self.bench, self.sun)
+        ed.move("15", self.bench, self.sun, allow_unsigned=True)
+        self.assertIn(("15", "dps"), ed.layout[self.sun])
+
+    def test_keeping_both_seats(self):
+        from raid_editor_ui import move_with_confirmation
+
+        ed, _ = self.make()
+        args = (ed, (self.bench, "14"), (self.tue, "4"), None)
+        with (
+            mock.patch("raid_editor_ui.messagebox.askyesnocancel", return_value=False) as three,
+            mock.patch("raid_editor_ui.messagebox.askyesno") as two,
+        ):
+            self.assertTrue(move_with_confirmation(*args))
+            three.assert_called_once()
+            self.assertEqual(ed.seats()["14"], [("n1", "10"), ("n2", "10")])
+            self.assertRegex(" ".join(ed.current["warnings"]), "one of these is allowed per")
+            # The approved double seat is not questioned again.
+            self.assertTrue(move_with_confirmation(ed, (self.tue, "14"), (self.tue2, "5"), None))
+            three.assert_called_once()
+            two.assert_not_called()
+        # The same raid twice cannot be kept.
+        with self.assertRaisesRegex(ValueError, "already in this party|conflicts"):
+            ed.move("14", self.tue2, ("n2", "10", 1), "25", keep_conflicts=True)
+
+    def test_unfinished_roster_can_be_applied_and_reopened(self):
+        from raid_attendance import export_snapshot
+        from raid_discord import messages, render_all_rosters
+        from raid_reporting import readable_report
+
+        ed, request = self.make()
+        ed.move("14", self.bench, self.tue, "4", keep_conflicts=True)
+        for pid, party in (("20", self.sun), ("21", self.sun)):
+            ed.move(pid, party, self.sunday_bench)
+        problems = " ".join(ed.apply_problems())
+        self.assertIn("8/10 seats, missing 2 tank", problems)
+        with self.assertRaisesRegex(ValueError, "Incomplete roster"):
+            ed.result()
+        for empty in (False, True):
+            if empty:
+                for party in (self.sun, ("n2", "10", 1)):
+                    for pid, _ in list(ed.layout[party]):
+                        ed.move(pid, party, self.sunday_bench, allow_rule_break=True)
+            result = ed.result(allow_problems=True)
+            json.dumps(result)
+            self.assertIn("NEEDS ATTENTION", readable_report(result))
+            raids = [r for r in result["rosters"] if not r["cancelled"]]
+            self.assertEqual([len(r["members"]) for r in raids], [10, 0 if empty else 8])
+            render_all_rosters(raids)
+            for raid in raids:
+                messages(result, raid)
+            _, saved = export_snapshot(result)
+            self.assertEqual(
+                [r["night_key"] for r in saved["raids"] if not r["cancelled"]],
+                ["n1"] if empty else ["n1", "n2"],
+            )
+            again = RosterEditor(result, request)
+            self.assertEqual(
+                {k: sorted(v) for k, v in again.layout.items()},
+                {k: sorted(v) for k, v in ed.layout.items()},
+            )
+
+    def test_shared_roster_keeps_the_broken_rules(self):
+        import raid_team as team
+
+        ed, _ = self.make()
+        ed.move("14", self.bench, self.tue, "4", keep_conflicts=True)
+        ed.change_role("1", self.tue, "healer", allow_rule_break=True)
+        doc = json.loads(json.dumps(team.build_proposal(ed, "Ana")))
+        self.assertTrue(doc["rules_overridden"])
+        self.assertFalse(doc["complete"])
+        other, _ = self.make()
+        report = team.import_proposal(other, doc)
+        self.assertEqual((report["placed"], report["notes"]), (20, []))
+        self.assertEqual(
+            {k: sorted(v) for k, v in other.layout.items()},
+            {k: sorted(v) for k, v in ed.layout.items()},
+        )
+
+    def test_apply_asks_about_problems(self):
+        from raid_editor_ui import RosterEditorDialog
+
+        dialog = mock.Mock(base=None)
+        dialog.editor, _ = self.make()
+        dialog.editor.move("4", self.tue, self.bench)
+        original = dialog.app.result
+        with mock.patch("raid_editor_ui.messagebox.askyesno", return_value=False) as ask:
+            RosterEditorDialog.apply(dialog)
+            self.assertIn("9/10 seats", ask.call_args.args[1])
+            self.assertIs(dialog.app.result, original)
+            ask.return_value = True
+            RosterEditorDialog.apply(dialog)
+        self.assertTrue(dialog.app.result["manual_edit"])
+
+
+class RaidWideRelationships(unittest.TestCase):
+    """Preferences are about sharing a raid. The party inside the raid never matters."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+
+    def uid(self, i):
+        return str(10**17 + i)
+
+    def raid_of(self, result, uid):
+        return next(
+            (r["name"] for r in result["rosters"] for m in r["members"] if m["player_id"] == uid),
+            None,
+        )
+
+    def test_party_inside_the_raid_does_not_count(self):
+        a, b = self.uid(20), self.uid(21)
+        event = self.event(1, "Hyjal 20 Man", "22-12-2026", 20, tanks=3)
+        event["signUps"][-1]["userId"], event["signUps"][-2]["userId"] = a, b
+        for kind, score in (("friend", 1), ("avoid", -1)):
+            pairs = [dict(a=a, b=b, kind=kind)]
+            result, request = self.solve_events([event], relationship_pairs=pairs)
+            editor = RosterEditor(result, request)
+            seen = set()
+            parties = sorted(editor.layout)
+            for target in parties:
+                here = next(k for k, ms in editor.layout.items() if (a, "dps") in ms)
+                if here != target:
+                    other = next(p for p, _ in editor.layout[target] if p != b)
+                    editor.move(a, here, target, other)
+                together = any({a, b} <= {p for p, _ in ms} for ms in editor.layout.values())
+                summary = editor.current["raw"]["relationship_summary"]
+                self.assertEqual(summary["score"], score)
+                self.assertEqual(summary["details"][0]["shared"], 1)
+                seen.add(together)
+            self.assertEqual(seen, {True, False})
+
+    def test_schedule_splits_or_joins_whole_raids(self):
+        event = self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 20, tanks=4)
+        plain, _ = self.solve_events([event])
+        dps = [
+            [m["player_id"] for m in r["members"] if m["role"] == "dps"]
+            for r in plain["rosters"]
+            if not r["cancelled"]
+        ]
+        self.assertEqual(len(dps), 2)
+        apart = [dict(a=min(dps[0][:2]), b=max(dps[0][:2]), kind="avoid")]
+        across = sorted([dps[0][2], dps[1][2]])
+        result, _ = self.solve_events(
+            [event],
+            relationship_pairs=[*apart, dict(a=across[0], b=across[1], kind="friend")],
+        )
+        self.assertNotEqual(
+            self.raid_of(result, apart[0]["a"]), self.raid_of(result, apart[0]["b"])
+        )
+        self.assertEqual(self.raid_of(result, across[0]), self.raid_of(result, across[1]))
+        self.assertEqual(result["relationship_summary"]["score"], 1)
+
+
+class MissingPeople(unittest.TestCase):
+    """The all-raids image lists who was left out and who did not sign up."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+
+    def uid(self, i):
+        return str(10**17 + i)
+
+    def profile(self, name, status="ok", label="", raid="10"):
+        target = dict(character=name, raid_type=raid, role="dps", spec="fire")
+        score = dict(status=status) if status else None
+        return dict(
+            last_name=name,
+            label=label,
+            wcl_records=[dict(target={**target, "class": "mage"}, score=score)],
+        )
+
+    def result(self):
+        event = self.event(1, "Hyjal 20 Man", "22-12-2026", 24, tanks=3)
+        event["signUps"][-1]["className"] = "Tentative"
+        event["signUps"].append(dict(event["signUps"][-1], userId="8" * 18, name="Gone"))
+        event["signUps"][-1]["className"] = "Absence"
+        return self.solve_events([event])
+
+    def test_lists(self):
+        from raid_discord import left_out
+
+        result, _ = self.result()
+        seated = {m["player_id"] for r in result["rosters"] for m in r["members"]}
+        self.assertEqual(len(seated), 20)
+        benched = [i for i in range(24) if self.uid(i) not in seated]
+        profiles = {
+            next(iter(seated)): self.profile("Rostered"),
+            self.uid(benched[0]): self.profile("Benched"),
+            "8" * 18: self.profile("Gone"),
+            "7" * 18: self.profile("zed", label="Alice"),
+            "6" * 18: self.profile("Ony", raid="40"),
+            "5" * 18: self.profile("NoLogs", status="no_logs"),
+            "4" * 18: self.profile("Linked", status=None),
+            "3" * 18: dict(last_name="NoParse", label="", wcl_records=[]),
+        }
+        unrostered, missing = left_out(result, profiles)
+        self.assertEqual(
+            {p["name"] for p in unrostered},
+            {p["name"] for p in result["players"] if p["signups"] and p["player_id"] not in seated},
+        )
+        self.assertEqual(len(unrostered), 4)
+        self.assertEqual({p["detail"] for p in unrostered}, {"Tue Hyjal"})
+        self.assertIn("Tentative", {p["tag"] for p in unrostered})
+        self.assertEqual(
+            [(p["name"], p["tag"], p["detail"]) for p in missing],
+            [
+                ("Alice", "", "Mage / Fire"),
+                ("Ony", "", "Mage / Fire"),
+            ],
+        )
+        self.assertEqual(left_out(result, {})[1], [])
+        # "Gone" marked absent, which counts as an answer in either list.
+        self.assertIn("8" * 18, {r["player"] for r in result["planning_rows"]})
+        self.assertNotIn("Gone", {p["name"] for p in unrostered})
+
+    def test_people_who_answered_unusably_and_pugs_are_not_listed(self):
+        from raid_discord import left_out
+
+        result, _ = self.result()
+        first = next(p for p in result["players"] if p["signups"])
+        pug = dict(first, player_id="gui-extra-1", name="Pug")
+        silent = dict(first, player_id="2" * 18, name="Ignored", signups=[])
+        result["players"] = [pug, silent]
+        result["planning_rows"] = [
+            dict(player="gui-extra-1", hypothetical="yes"),
+            dict(player="2" * 18),
+        ]
+        self.assertEqual(left_out(result, {"2" * 18: self.profile("Ignored")}), ([], []))
+
+    def test_image_and_window(self):
+        from raid_discord import render_all_rosters
+
+        result, request = self.result()
+        raids = [r for r in result["rosters"] if not r["cancelled"]]
+        person = dict(name="N" * 90, cls="mage", detail="x" * 200, tag="Tentative")
+        plain = render_all_rosters(raids)
+        both = render_all_rosters(raids, "", ([person] * 3, [person] * 41))
+        self.assertGreater(both.size[0] * both.size[1], plain.size[0] * plain.size[1])
+        self.assertEqual(render_all_rosters(raids, "", ([], [])).size, plain.size)
+        try:
+            import tkinter as tk
+
+            from raid_discord_ui import DiscordExportDialog
+            from raid_gui import RaidApp
+
+            root = tk.Tk()
+        except (ImportError, tk.TclError) as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            app = RaidApp(root)
+            with tempfile.TemporaryDirectory() as tmp:
+                app.profile_store = ProfileStore(Path(tmp) / "p.json")
+                app.install_result(result, request)
+                app.profile_store.data["raid-helper"]["7" * 18] = self.profile("Zed")
+                # One raid, but there are people to show.
+                export = DiscordExportDialog(app)
+                self.assertEqual(export.combo.cget("values")[-1], "All raids · image only")
+                export.step(9)
+                self.assertGreater(export.full_image.size[1], 0)
+                self.assertIn("not rostered: 4", export.status.get())
+                self.assertIn("no signup: 1", export.status.get())
+                export.window.destroy()
+                app.profile_store = None
+                DiscordExportDialog(app).window.destroy()
+        finally:
+            root.destroy()
+
+
+class RelationshipsKeepBuffs(unittest.TestCase):
+    """Playing together or apart never costs a raid an important buff for nothing."""
+
+    def model_allows(self, before, after, buffs):
+        """Whether the rule accepts going from one pair of raids to another."""
+        from ortools.sat.python import cp_model
+
+        m = cp_model.CpModel()
+        by_slot = {}
+        for slot in before:
+            entries = []
+            for p, role in {*before[slot], *after[slot]}:
+                v = m.NewBoolVar(f"{slot}_{p.name}")
+                m.Add(v == int((p, role) in after[slot]))
+                entries.append((p, role, v))
+            by_slot[slot] = entries
+        rb.protect_important_buffs(m, by_slot, before, buffs)
+        return cp_model.CpSolver().Solve(m) in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+
+    def test_rule(self):
+        def who(i, cls):
+            spec = {"hunter": "marksmanship", "warlock": "destruction"}.get(cls, "fire")
+            c = config()
+            rows = [row(i, "dps", cls, spec, n1_10="yes")]
+            return rb.players_from_rows(rows, c["nights"], c["raids"])[0], "dps"
+
+        hunter, mage, warlock, other = (
+            who(0, "hunter"),
+            who(1, "mage"),
+            who(2, "warlock"),
+            who(3, "mage"),
+        )
+        a, b = ("n1", "10"), ("n2", "10")
+
+        def aura(weight, needs=1):
+            return dict(
+                name="Aura", weight=weight, providers=[{"class": "hunter"}], needs_count=needs
+            )
+
+        curse = dict(name="Curse", weight=1, providers=[{"class": "warlock"}])
+        swap = ({a: [hunter], b: [mage]}, {a: [mage], b: [hunter]})
+        # The other raid gets the buff it lacked.
+        self.assertTrue(self.model_allows(*swap, [aura(3)]))
+        # The other raid already had it, so nothing is gained.
+        second = who(4, "hunter")
+        loses = ({a: [hunter], b: [mage, second]}, {a: [mage], b: [hunter, second]})
+        self.assertFalse(self.model_allows(*loses, [aura(3)]))
+        self.assertFalse(self.model_allows(*loses, [aura(2)]))
+        self.assertTrue(self.model_allows(*loses, [aura(1)]))  # not an important buff
+        # Any buff counts as the gain, but it has to be in a different raid.
+        self.assertFalse(
+            self.model_allows(
+                {a: [hunter], b: [other, second]},
+                {a: [warlock], b: [other, second]},
+                [aura(3), curse],
+            )
+        )
+        self.assertTrue(
+            self.model_allows(
+                {a: [hunter], b: [other, second]},
+                {a: [other], b: [warlock, second]},
+                [aura(3), curse],
+            )
+        )
+        # One gain does not pay for two losses.
+        blessing = dict(name="Blessing", weight=3, providers=[{"class": "hunter"}])
+        self.assertFalse(
+            self.model_allows(
+                {a: [hunter], b: [other, second]},
+                {a: [other], b: [warlock, second]},
+                [aura(3), blessing, curse],
+            )
+        )
+        # Falling below the number of providers a buff needs is a loss too.
+        self.assertFalse(
+            self.model_allows(
+                {a: [hunter, second], b: [mage]}, {a: [hunter, mage], b: [other]}, [aura(3, 2)]
+            )
+        )
+
+    def test_schedule_keeps_the_buff(self):
+        c = config()
+        c["solver"].update(time_limit_seconds=6, num_workers=1, absolute_gap_points=0)
+        # Worth so little that the 40-point allowance would not protect the buff.
+        c["weights"]["buff_base"] = 1
+        roles = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ] * 2
+        roles += [("dps", "hunter", "marksmanship")] * 2 + [("dps", "mage", "fire")] * 10
+        rows = [row(i, *who, n1_10="yes") for i, who in enumerate(roles)]
+        pairs = [dict(a="8", b="9", kind="friend")]  # the only two hunters
+        for weight, together in ((3, False), (1, True)):
+            players = rb.players_from_rows(rows, c["nights"], c["raids"])
+            buffs = [dict(name="Aura", weight=weight, providers=[{"class": "hunter"}])]
+            result = rb.solve(players, c, buffs, [], pairs)
+            raids = [{p.name for p, _ in ms} for ms in result["slots"].values() if ms]
+            self.assertEqual(len(raids), 2)
+            self.assertEqual(any({"8", "9"} <= r for r in raids), together, weight)
+
+
+class OnyxiaWithEmptySeats(unittest.TestCase):
+    """Onyxia may run with 35 to 40 players, and shows its empty seats."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+
+    def raid(self, count):
+        result, request = self.solve_events([self.event(1, "Onyxia", "22-12-2026", count)])
+        return result, request, next(r for r in result["rosters"] if r["raid_type"] == "40")
+
+    def test_numbers(self):
+        for count, seated in ((35, 35), (37, 37), (40, 40), (45, 40)):
+            _, _, raid = self.raid(count)
+            self.assertFalse(raid["cancelled"], count)
+            self.assertEqual(len(raid["members"]), seated)
+        _, _, raid = self.raid(34)
+        self.assertTrue(raid["incomplete"])
+        self.assertEqual(raid["seats_needed"], 1)
+
+    def test_splits_and_other_raids_must_be_full(self):
+        import raid_types
+        import raid_viability as viability
+
+        for rc in (raid_types.onyxia_rules(30), config()["raids"]["20"], config()["raids"]["10"]):
+            self.assertEqual(viability.minimum_size(rc), rc["size"])
+        self.assertEqual(config()["raids"]["40"], raid_types.onyxia_rules())
+        result, _ = self.solve_events(
+            [self.event(1, "Hyjal 20 Man", "22-12-2026", 19)],
+        )
+        self.assertTrue(result["rosters"][0]["cancelled"])
+
+    def test_empty_seats_are_mentioned_and_shown(self):
+        from raid_discord import render_roster_image
+        from raid_reporting import empty_text, open_seats, readable_report
+
+        result, request, raid = self.raid(35)
+        self.assertEqual(empty_text(raid), "5 empty seats")
+        self.assertEqual(sum(open_seats(raid).values()), 5)
+        report = readable_report(result)
+        self.assertIn("35/40 seats", report)
+        self.assertIn("5 empty seats", report)
+        # All eight parties are drawn, also when one of them is empty.
+        full = self.raid(40)[2]
+        self.assertEqual(render_roster_image(raid).size, render_roster_image(full).size)
+        self.assertEqual(open_seats(full), {})
+        # A split of 33 has 33 seats, not 35.
+        odd = dict(size=33, members=[0] * 32, groups=[dict(number=1, members=[0] * 5)])
+        self.assertEqual(sum(open_seats(odd).values()), 1)
+        editor = RosterEditor(result, request)
+        self.assertEqual(editor.apply_problems(), [])
+        self.assertIn("can run with 35/40 players", " ".join(editor.current["warnings"]))
+        self.assertAlmostEqual(editor.current["score"], result["stats"][-1]["score"], delta=1)
+        party = next(k for k, ms in editor.layout.items() if any(r == "dps" for _, r in ms))
+        pid = next(p for p, r in editor.layout[party] if r == "dps")
+        editor.move(pid, party, (party[0], None, None))
+        self.assertIn("34/40 seats", " ".join(editor.apply_problems()))
+
+    def test_roster_page_lists_the_empty_seats(self):
+        try:
+            import tkinter as tk
+
+            from raid_gui import RaidApp
+
+            root = tk.Tk()
+        except (ImportError, tk.TclError) as e:
+            self.skipTest(f"Tkinter unavailable: {e}")
+        try:
+            result, request, raid = self.raid(36)
+            app = RaidApp(root)
+            app.profile_store = None
+            app.install_result(result, request)
+            app.raid_tree.selection_set(str(result["rosters"].index(raid)))
+            app.show_raid()
+            self.assertIn("4 empty seats", app.raid_desc.get())
+            names = [app.party_tree.set(i, "Player") for i in app.party_tree.get_children()]
+            self.assertEqual((len(names), names.count("EMPTY")), (40, 4))
+        finally:
+            root.destroy()
+
+
+class TentativeFirstRaid(unittest.TestCase):
+    """A seat on a tentative signup does not earn the first-raid bonus."""
+
+    solve_events = Onyxia.solve_events
+    event = Onyxia.event
+
+    def uid(self, i):
+        return str(10**17 + i)
+
+    def test_tentative_seats_earn_no_first_raid_bonus(self):
+        # Exactly ten people, two of them tentative: they fill the raid without a bonus.
+        event = self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 10, tanks=2)
+        event["signUps"][4]["roleName"] = "DPS"
+        for s in event["signUps"][-2:]:
+            s["className"] = "Tentative"
+        event["signUps"][4].update(className="Mage", specName="Fire")
+        event["signUps"][5].update(className="Mage", specName="Fire", roleName="DPS")
+        result, request = self.solve_events([event])
+        self.assertEqual(len(result["rosters"][0]["members"]), 10)
+        editor = RosterEditor(result, request)
+        self.assertEqual(editor.current["points"]["everyone_placed"], 8000)
+        self.assertAlmostEqual(editor.current["score"], result["stats"][-1]["score"], delta=1)
+
+    def test_a_firm_signup_for_another_raid_still_counts(self):
+        rows = [row(0, "dps", "mage", "fire", n1_10="yes", n2_20="yes")]
+        c = config()
+        player = rb.players_from_rows(rows, c["nights"], c["raids"])[0]
+        player.signup_states["n1", "10"] = "tentative"
+        self.assertFalse(player.earns_first_raid("n1", "10"))
+        self.assertTrue(player.earns_first_raid("n2", "20"))
+
+    def test_late_players_go_before_new_tentative_ones(self):
+        """A late signup's second raid beats a tentative player's first."""
+        first = self.event(1, "Barrow Deeps 10 Man", "22-12-2026", 40, tanks=2)
+        second = self.event(2, "Hyjal 20 Man", "24-12-2026", 40, tanks=3)
+        first["signUps"] = first["signUps"][:6] + first["signUps"][6:10]
+        mages = [s for s in second["signUps"] if s["specName"] == "Fire"]
+        others = [s for s in second["signUps"] if s["specName"] != "Fire"]
+        firm = [s for s in mages if s["userId"] in {x["userId"] for x in first["signUps"]}]
+        for s in firm:
+            s["className"] = "Late"
+        fresh = [s for s in mages if s not in firm][: 20 - len(others)]
+        for s in fresh:
+            s["className"] = "Tentative"
+        second["signUps"] = [*others, *firm, *fresh]
+        result, _ = self.solve_events([first, second])
+        hyjal = next(r for r in result["rosters"] if r["raid_type"] == "20")
+        seated = {m["player_id"] for m in hyjal["members"]}
+        self.assertTrue(firm)
+        self.assertLessEqual({s["userId"] for s in firm}, seated)
+        self.assertLess(sum(s["userId"] in seated for s in fresh), len(fresh))
+
+
+class PartyGrouping(unittest.TestCase):
+    """Tanks stand with melee, healers with ranged; the raid as a whole stays mixed."""
+
+    def players(self, kinds):
+        rows = [row(i, *kind, n1_10="yes") for i, kind in enumerate(kinds)]
+        c = config()
+        return c, rows, rb.players_from_rows(rows, c["nights"], c["raids"])
+
+    def test_who_is_out_of_place(self):
+        _, _, players = self.players(
+            [
+                ("tank", "warrior", "protection"),
+                ("dps", "rogue", "combat"),
+                ("healer", "priest", "holy"),
+                ("dps", "mage", "fire"),
+                ("dps", "shaman", "enhancement"),
+            ]
+        )
+        tank, rogue, healer, mage, shaman = [(p, p.role) for p in players]
+        self.assertEqual(rb.out_of_place([tank, rogue, shaman]), 0)
+        self.assertEqual(rb.out_of_place([healer, mage]), 0)
+        self.assertEqual(rb.out_of_place([tank, rogue, shaman, mage]), 1)
+        self.assertEqual(rb.out_of_place([tank, rogue, healer, mage]), 2)
+        self.assertEqual(rb.out_of_place([]), 0)
+
+    def test_devotion_aura_only_counts_for_tanks(self):
+        data = json.loads((ROOT / "config" / "buffs.json").read_text())
+        aura = [b for b in data["group_buffs"] if b["name"] == "Devotion Aura"]
+        _, _, players = self.players(
+            [
+                ("dps", "paladin", "retribution"),
+                ("dps", "rogue", "combat"),
+                ("tank", "warrior", "protection"),
+                ("tank", "paladin", "protection"),
+            ]
+        )
+        ret, rogue, tank, paladin = [(p, p.role) for p in players]
+        self.assertEqual(rb.party_effects([ret, rogue], aura, 1)[0], 0)
+        self.assertEqual(rb.party_effects([ret, rogue, tank], aura, 1)[0], 3)
+        self.assertEqual(rb.party_effects([paladin, tank, rogue], aura, 1)[0], 6)
+
+    def test_schedule_groups_parties_and_mixes_the_raid(self):
+        kinds = [
+            ("tank", "warrior", "protection"),
+            ("tank", "druid", "feral"),
+            ("healer", "priest", "holy"),
+            ("healer", "shaman", "restoration"),
+        ]
+        kinds += [("dps", "rogue", "combat")] * 5 + [("dps", "mage", "fire")] * 5
+        c, rows, players = self.players(kinds)
+        c["solver"].update(time_limit_seconds=6, num_workers=2, absolute_gap_points=0)
+        result = rb.solve(players, c, [], [])
+        self.assertEqual(
+            {k: rb.dps_mix(result["slots"]["n1", "10"])[k] for k in ("melee", "ranged")},
+            {"melee": 3, "ranged": 3},
+        )
+        parties = [m for m in result["groups"]["n1", "10"].values() if m]
+        self.assertEqual([rb.out_of_place(m) for m in parties], [0, 0])
+        output = serialize_result(rb, players, result, c, [], [], [], "", {})
+        editor = RosterEditor(
+            dict(output, planning_rows=rows, planning_buffs={"buffs": [], "group_buffs": []}),
+            dict(config=c),
+        )
+        self.assertEqual(editor.current["score"], result["solver_stats"]["score"])
+        # Swapping a rogue and a mage puts one player out of place in each party.
+        where = {editor.by_id[p].cls: (k, p) for k, ms in editor.layout.items() for p, _ in ms}
+        (melee, rogue), (ranged, mage) = where["rogue"], where["mage"]
+        editor.move(rogue, melee, ranged, mage)
+        self.assertEqual(editor.current["points"]["party_grouping"], -40)
+        self.assertEqual(sum(points for points, _ in editor.log[-1][2]), -40)
+        self.assertIn("mixes tanks/melee", editor.log[-1][2][0][1])
 
 
 if __name__ == "__main__":

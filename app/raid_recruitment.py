@@ -1,10 +1,11 @@
-"""Find the minimum hypothetical recruits for one more viable raid of either size."""
+"""Find the minimum hypothetical recruits for one more viable raid."""
 
 from collections import Counter, defaultdict
 
 import raid_viability as viability
 from ortools.sat.python import cp_model
 from raid_solver_settings import solver_worker_count
+from raid_types import base_name, excludes, exclusive_slots, kind_label, offered, repeats
 
 # Representative valid specs; diversity and DPS balance break ties between plans.
 CANDIDATES = [
@@ -23,8 +24,11 @@ CANDIDATES = [
 ]
 
 
-def calculate(players, cfg, rosters, emit):
-    """Preserve existing raid counts and participation; allow legal reshuffling."""
+def calculate(players, cfg, rosters, emit, wanted=None):
+    """Preserve existing raid counts and participation; allow legal reshuffling.
+
+    `wanted` is the raid type to add; without it, the cheapest raid of any type is chosen.
+    """
     active = [r for r in rosters if not r["cancelled"]]
     counts = Counter((r["night_key"], r["raid_type"]) for r in active)
     previous = Counter(p["player_id"] for r in active for p in r["members"])
@@ -34,17 +38,42 @@ def calculate(players, cfg, rosters, emit):
         for p in r["members"]
     }
     candidates, unresolved = [], False
+    planned = already_full = 0
     for night in cfg["nights"]:
         for raid_type, rc in cfg["raids"].items():
-            # Match the scheduler: only 10-player types may repeat on a night.
-            if rc["size"] != 10 and counts[night, raid_type]:
+            if wanted and raid_type != wanted:
                 continue
-            emit("status", message=f"Checking {rc['size']}-man on {cfg['nights'][night]}…", stage=1)
+            # Only plan raids that are on the calendar.
+            if not offered(cfg, night, raid_type, players):
+                continue
+            # Match the scheduler: only some raids may run more than once on a night.
+            if not repeats(rc) and counts[night, raid_type]:
+                already_full += 1
+                continue
+            planned += 1
+            emit(
+                "status",
+                message=f"Checking {kind_label(raid_type, rc)} on {cfg['nights'][night]}…",
+                stage=1,
+            )
             plan, status = _plan(players, cfg, counts, previous, prior_slots, night, raid_type)
             if plan:
                 candidates.append(plan)
             if status != cp_model.INFEASIBLE and (not plan or not plan["minimum_proven"]):
                 unresolved = True
+    if wanted and not planned:
+        name = base_name(cfg["raids"][wanted])
+        return dict(
+            recruits=[],
+            feasible=False,
+            minimum_proven=True,
+            message=(
+                f"Every {name} event this week already has its raid, and only one can run per "
+                "event. No PUGs were added."
+                if already_full
+                else f"There is no {name} event this week. No PUGs were added."
+            ),
+        )
     if not candidates:
         return dict(
             recruits=[],
@@ -86,7 +115,7 @@ def calculate(players, cfg, rosters, emit):
     best["message"] = (
         f"{certainty}: {total} {'PUG' if total == 1 else 'PUGs'}"
         + (f" ({breakdown})" if breakdown else "")
-        + f". Extra {best['capacity']}-man: {cfg['nights'][best['night']]}, {best['capacity']} seats. "
+        + f". Extra {best['kind']}: {cfg['nights'][best['night']]}, {best['capacity']} seats. "
         + ("PUGs added to the list. " if total else "No PUGs need to be added. ")
         + "Build the schedule again to apply the plan."
     )
@@ -97,7 +126,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
     m = cp_model.CpModel()
     nights, raids = cfg["nights"], cfg["raids"]
     target = dict(counts)
-    if raids[raid_type]["size"] != 10 and counts[night, raid_type]:
+    if not repeats(raids[raid_type]) and counts[night, raid_type]:
         return None, cp_model.INFEASIBLE
     target[night, raid_type] = counts[night, raid_type] + 1
     slots = [(n, t, i) for n in nights for t in raids for i in range(1, target.get((n, t), 0) + 1)]
@@ -115,8 +144,8 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
                 role_entries[n, t, i].append((profile, role, v))
                 m.AddHint(v, int((p.name, n, t, i, role) in prior_slots))
         assigned = by_player[p.idx]
-        for n in nights:
-            m.Add(sum(v for nn, t, i, role, v in assigned if nn == n) <= 1)
+        for group in exclusive_slots(cfg, raids):
+            m.Add(sum(v for n, t, i, role, v in assigned if (n, t) in group) <= 1)
         for t in raids:
             m.Add(sum(v for n, tt, i, role, v in assigned if tt == t) <= 1)
         m.Add(sum(v for *_, v in assigned) >= previous[p.name])
@@ -135,7 +164,8 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
             recruits[n, t, i, j] = v
             es.append((role, cls, style, v))
         total = sum(v for *_, v in es)
-        m.Add(total == size)
+        m.Add(total <= size)
+        m.Add(total >= viability.minimum_size(rc))
         for role, minimum, maximum in [
             ("tank", rc["min_tanks"], rc["max_tanks"]),
             ("healer", rc["min_healers"], rc["max_healers"]),
@@ -175,7 +205,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
                 conflicts = [
                     v
                     for nn, tt, i, r, v in by_player[p.idx]
-                    if (nn == n and tt != t) or (nn != n and tt == t)
+                    if (nn, tt) != (n, t) and excludes(cfg, n, t, nn, tt)
                 ]
                 if conflicts:
                     f = m.NewBoolVar(f"free_{p.idx}_{n}_{t}")
@@ -189,7 +219,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
                     role = CANDIDATES[j][0]
                     free.append((viability.role_mask([role, "dps"]), v))
             # Non-expandable types have only a single scheduled instance.
-            if rc["size"] == 10 or not target.get((n, t), 0):
+            if repeats(rc) or not target.get((n, t), 0):
                 viability.enforce_if_viable(
                     m, free, rc, target.get((n, t), 0) + 1, None, f"next_{n}_{t}"
                 )
@@ -233,6 +263,7 @@ def _plan(players, cfg, counts, previous, prior_slots, night, raid_type):
         recruits=recs,
         night=night,
         raid_type=raid_type,
+        kind=kind_label(raid_type, raids[raid_type]),
         capacity=raids[raid_type]["size"],
         penalty=solver.Value(change_weight * change_penalty + sum(penalties)),
         minimum_proven=min_proven,

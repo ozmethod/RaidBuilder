@@ -9,6 +9,7 @@ from pathlib import Path
 from raid_discord import discord_ids
 from raid_helper import lockout_week_start
 from raid_paths import DATA_DIR
+from raid_types import both_possible, core_types, for_events
 
 ATTENDANCE_PATH = DATA_DIR / "attendance_history.json"
 
@@ -17,6 +18,7 @@ ROTATION_WEIGHTS = {
     "bench_rotation_10": 40,
     "bench_rotation_20": 40,
     "bench_rotation_both": 40,
+    "bench_rotation_40": 40,  # Onyxia: its own streak, never part of the others
 }
 MAX_MISSES = 3
 ROTATION_STATUSES = {"available", "bench"}
@@ -74,7 +76,8 @@ def export_snapshot(result):
         attendees = sorted(ids[p["player_id"]] for p in members if p["player_id"] in ids)
         for uid in attendees:
             lockout = (uid, r["raid_type"])
-            if lockout in seen_lockouts:
+            # An officer may keep both seats in the editor; the scheduler never does.
+            if lockout in seen_lockouts and not result.get("manual_edit"):
                 raise ValueError("Duplicate player/raid-type lockout in exported schedule.")
             seen_lockouts.add(lockout)
         # Preserve verified roster names and party assignments for the history
@@ -104,7 +107,8 @@ def export_snapshot(result):
                 "run": r["run"],
                 "name": r["name"],
                 "size": r["size"],
-                "cancelled": r["cancelled"],
+                # Applied with nobody in it: that raid is not happening.
+                "cancelled": r["cancelled"] or not r["members"],
                 "incomplete": r.get("incomplete", False),
                 "rostered_count": len(members),
                 "attendee_ids": attendees,
@@ -115,7 +119,12 @@ def export_snapshot(result):
     return week, {
         "source": "discord_export",
         "events": {
-            k: {"event_id": event.get("event_id", ""), "date": event["date"]}
+            k: {
+                "event_id": event.get("event_id", ""),
+                "date": event["date"],
+                **({"start": event["start"]} if event.get("start") is not None else {}),
+                **({"later_nights": event["later_nights"]} if event.get("later_nights") else {}),
+            }
             for k, event in sorted(sources.items())
         },
         "players": players,
@@ -192,12 +201,17 @@ def rotation_credits(history, target_week, raid_types):
     A skipped/unavailable week is neutral. Attendance resets the corresponding
     raid streak. Only completing both resets the combined streak, which grows
     when an eligible player receives zero or one of two possible raids.
+    Onyxia has a streak of its own and plays no part in the combined one.
     """
     types = set(raid_types)
+    core = set(core_types(types))
     credits = {}
     for week, snapshot in sorted(history["weeks"].items()):
         if week >= target_week:
             break
+        rules = for_events(
+            {"nights": {}, "raids": dict.fromkeys(sorted(types))}, snapshot.get("events", {})
+        )
         active = set()
         attended = {}
         for raid in snapshot["raids"]:
@@ -222,9 +236,9 @@ def rotation_credits(history, target_week, raid_types):
                     info[t] = 0
                 elif any(r == t for _, r in eligible):
                     info[t] = min(MAX_MISSES, info.get(t, 0) + 1)
-            if len(types) >= 2 and types <= got:
+            if len(core) >= 2 and core <= got:
                 info["both"] = 0
-            elif any(n != m and r != t for n, r in eligible for m, t in eligible):
+            elif both_possible(rules, eligible):
                 info["both"] = min(MAX_MISSES, info.get("both", 0) + 1)
     return {
         uid: {k: v for k, v in info.items() if v}
@@ -246,7 +260,9 @@ def load_rotation_credits(rows, source, event_sources, cfg):
     """Only verified current Discord identities can earn historical credits."""
     if source != "raid-helper" or not event_sources:
         return {}, None
-    if not any(rotation_weights(cfg).values()):
+    # The both-raids bonus depends on the same history as the rotation weights.
+    enabled = cfg.get("bench_rotation_enabled", True)
+    if not enabled or not any([*rotation_weights(cfg).values(), cfg["weights"]["both_raids"]]):
         return {}, None
     try:
         week = scheduled_week(event_sources)
@@ -259,8 +275,8 @@ def load_rotation_credits(rows, source, event_sources, cfg):
 
 
 def rotation_awards(credits, weights, assigned_types, raid_types):
-    """Exact point breakdown; the combined bonus requires both raid types."""
-    types = set(raid_types)
+    """Exact point breakdown; the combined bonus requires both core raid types."""
+    types = set(core_types(raid_types))
     assigned = set(assigned_types)
     return {
         key: weights.get(key, default) * credits.get(t, 0)
